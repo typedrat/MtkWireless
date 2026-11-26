@@ -922,6 +922,7 @@ struct mwx_softc {
 	bool			sc_c3_remap_l2_saved;
 	uint32_t		sc_c3_unhandled_events;
 	uint32_t		sc_c3_rx_ccmp_frag;
+	uint32_t		sc_c3_txd_errors;
 	uint8_t			sc_c3_last_unhandled_eid;
 };
 
@@ -8989,10 +8990,163 @@ mt7921_lmac_mapping(uint8_t ac)
 	return 3 - ac;
 }
 
+#define MWX_C3_WTBL_ITCR		0x820d43b0
+#define MWX_C3_WTBL_ITCR_WR		(1U << 16)
+#define MWX_C3_WTBL_ITCR_EXEC		(1U << 31)
+#define MWX_C3_WTBL_ITDR0		0x820d43b8
+#define MWX_C3_WTBL_ITDR1		0x820d43bc
+#define MWX_C3_WTBL_SPE_IDX_SEL		(1U << 6)
+/* First fixed-rate entry: CCK 1/2/5.5/11 at 14..17, OFDM 6..54 at 18..25. */
+#define MWX_C3_BASIC_RATES_TBL		14
+
+/* Programs fixed-rate table entry idx (TXD6 TX_RATE names an entry on
+ * Connac3) with an MT_TX_RATE value (mt7925_mac_set_fixed_rate_table). */
+static void
+mwx_c3_set_fixed_rate(struct mwx_softc *sc, uint8_t idx, uint16_t rate)
+{
+	mwx_write(sc, MWX_C3_WTBL_ITDR0, rate);
+	mwx_write(sc, MWX_C3_WTBL_ITDR1, MWX_C3_WTBL_SPE_IDX_SEL);
+	mwx_write(sc, MWX_C3_WTBL_ITCR,
+	    MWX_C3_WTBL_ITCR_WR | MWX_C3_WTBL_ITCR_EXEC | idx);
+}
+
+/* mt7925_mac_init_basic_rates: Linux's mt76_rates order, mode << 6 | idx. */
+static void
+mwx_c3_init_basic_rates(struct mwx_softc *sc)
+{
+	static const uint16_t rates[] = {
+		MT_PHY_TYPE_CCK << 6 | 0, MT_PHY_TYPE_CCK << 6 | 1,
+		MT_PHY_TYPE_CCK << 6 | 2, MT_PHY_TYPE_CCK << 6 | 3,
+		MT_PHY_TYPE_OFDM << 6 | 11, MT_PHY_TYPE_OFDM << 6 | 15,
+		MT_PHY_TYPE_OFDM << 6 | 10, MT_PHY_TYPE_OFDM << 6 | 14,
+		MT_PHY_TYPE_OFDM << 6 | 9, MT_PHY_TYPE_OFDM << 6 | 13,
+		MT_PHY_TYPE_OFDM << 6 | 8, MT_PHY_TYPE_OFDM << 6 | 12,
+	};
+	unsigned i;
+
+	for (i = 0; i < nitems(rates); i++)
+		mwx_c3_set_fixed_rate(sc, MWX_C3_BASIC_RATES_TBL + i, rates[i]);
+}
+
+/* MAC band of a channel: MT7927 runs DBDC with 2.4 GHz on band 0 and 5/6
+ * GHz on band 1; MT7925 has one band. */
+static uint8_t
+mwx_c3_band_idx(struct mwx_softc *sc, const struct ieee80211_channel *c)
+{
+	if (sc->sc_hwtype != MWX_HW_MT7927 || c == NULL)
+		return 0;
+	return IEEE80211_IS_CHAN_2GHZ(c) ? 0 : 1;
+}
+
+/*
+ * Connac3 TXD (mt7925_mac_write_txwi, 802.11 header format). Unicast data
+ * uses firmware rate control; management and multicast use the basic-rate
+ * entry of the band, with BA disabled as Linux does for fixed rates.
+ * TODO(connac3): AWDL frames still need the Connac2 path's queue, PID,
+ * sequence and TX-ladder policy; until then they go out at the basic rate.
+ */
+static void
+mwx_c3_mac_write_txwi(struct mwx_softc *sc, struct mbuf *m,
+    struct ieee80211_node *ni, struct mt76_txwi *txp)
+{
+	static const struct timeval txs_interval = { 0, 250000 };
+	static const uint8_t tid_to_lmac[] = { 1, 0, 0, 1, 2, 2, 3, 3 };
+	struct mwx_node *mn = (struct mwx_node *)ni;
+	struct ieee80211_frame *wh = mtod(m, struct ieee80211_frame *);
+	const bool awdl = ni == &sc->sc_awdl_vif.vif_mn.ni ||
+	    ni == &sc->sc_awdl_peers[0].ni || ni == &sc->sc_awdl_peers[1].ni ||
+	    ni == &sc->sc_awdl_peers[2].ni;
+	const mwx_vif *vif = awdl ? &sc->sc_awdl_vif : &sc->sc_vif;
+	uint8_t type = (wh->i_fc[0] & IEEE80211_FC0_TYPE_MASK) >>
+	    IEEE80211_FC0_TYPE_SHIFT;
+	uint8_t subtype = (wh->i_fc[0] & IEEE80211_FC0_SUBTYPE_MASK) >>
+	    IEEE80211_FC0_SUBTYPE_SHIFT;
+	const bool data = type == (IEEE80211_FC0_TYPE_DATA >> IEEE80211_FC0_TYPE_SHIFT);
+	const bool multicast = IEEE80211_IS_MULTICAST(wh->i_addr1);
+	mtk_wlan_c3_txd p;
+	u_int hdrlen;
+	uint8_t lmac_ac = 0;	/* VO */
+
+	memset(&p, 0, sizeof(p));
+	if (type == (IEEE80211_FC0_TYPE_CTL >> IEEE80211_FC0_TYPE_SHIFT))
+		hdrlen = sizeof(struct ieee80211_frame_min);
+	else
+		hdrlen = ieee80211_get_hdrlen(wh);
+
+	if (data && ieee80211_has_qos(wh))
+		p.tid = ieee80211_get_qos(wh) & IEEE80211_QOS_TID & 7;
+	if (!data) {
+		const uint8_t *frm = mtod(m, const uint8_t *) + hdrlen;
+
+		p.tid = 0;	/* MT_TX_NORMAL */
+		if (subtype == (IEEE80211_FC0_SUBTYPE_ACTION >>
+		    IEEE80211_FC0_SUBTYPE_SHIFT) &&
+		    mbuf_len(m) >= hdrlen + 2 && frm[0] == IEEE80211_CATEG_BA &&
+		    frm[1] == IEEE80211_ACTION_ADDBA_REQ)
+			p.tid = 2;	/* MT_TX_ADDBA */
+	}
+
+	if (data && (sc->sc_knobs & MWX_KNOB_TX_VO) == 0)
+		lmac_ac = tid_to_lmac[ieee80211_has_qos(wh) ? p.tid : 0];
+	p.queue = vif->wmm_idx * MWX_MAX_WMM_SETS + lmac_ac;
+	if (awdl && !data)
+		p.queue = MT_LMAC_ALTX0;
+
+	p.frame_len = mbuf_pkthdr_len(m);
+	p.wlan_idx = mn->wcid;
+	p.own_mac = vif->omac_idx;
+	p.band = mwx_c3_band_idx(sc, ni->ni_chan);
+	p.hdr_len = hdrlen;
+	p.frame_type = type;
+	p.subtype = subtype;
+	p.tx_count = 15;
+	p.protect = (wh->i_fc[1] & IEEE80211_FC1_PROTECTED) != 0;
+	p.multicast = multicast;
+	p.dis_mat = true;
+
+	p.pid = MT_PACKET_ID_NO_SKB;
+	if (!awdl && data && !multicast &&
+	    ratecheck(&sc->sc_txs_last, &txs_interval)) {
+		p.pid = MT_PACKET_ID_FIRST;
+		p.tx_status = true;
+		p.ba_disable = true;
+	}
+
+	if (!data || multicast || awdl) {
+		p.has_fixed_rate = true;
+		/* 1 Mbit/s CCK on 2.4 GHz, 6 Mbit/s OFDM elsewhere. */
+		p.fixed_rate = MWX_C3_BASIC_RATES_TBL +
+		    (ni->ni_chan && !IEEE80211_IS_CHAN_2GHZ(ni->ni_chan) ? 4 : 0);
+		p.ba_disable = true;
+	}
+
+	/* Null/QoS-Null keeps its explicit PM bit; see the Connac2 writer for
+	 * why uplink data during an off-channel handshake is marked dozing. */
+	if (!awdl && data) {
+		if (wh->i_fc[0] & IEEE80211_FC0_SUBTYPE_NODATA)
+			p.power_mgmt = true;
+		else if (mwx_infra_ps(sc) &&
+		    (wh->i_fc[1] & IEEE80211_FC1_DIR_MASK) == IEEE80211_FC1_DIR_TODS) {
+			wh->i_fc[1] |= IEEE80211_FC1_PWR_MGT;
+			p.power_mgmt = true;
+		}
+	}
+
+	if (mtk_wlan_c3_txd_build(&p, (uint8_t *)txp->txwi) != 0) {
+		/* Out-of-range field: leave a zero TXD, which the hardware
+		 * drops, rather than a half-built one. */
+		sc->sc_c3_txd_errors++;
+	}
+}
+
 void
 mt7921_mac_write_txwi(struct mwx_softc *sc, struct mbuf *m,
     struct ieee80211_node *ni, struct mt76_txwi *txp)
 {
+	if (mwx_is_connac3(sc)) {
+		mwx_c3_mac_write_txwi(sc, m, ni, txp);
+		return;
+	}
 	struct mwx_node *mn = (struct mwx_node *)ni;
 	struct ieee80211_frame *wh;
 	uint32_t val, p_fmt, omac_idx;
