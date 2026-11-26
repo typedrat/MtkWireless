@@ -25,6 +25,9 @@ pub const FW_FEATURE_NON_DL: u8 = 0x40;
 
 pub const FW_START_OVERRIDE: u32 = 0x01;
 
+/// RAM region type byte: the region holds the CLC regulatory tables.
+pub const FW_TYPE_CLC: u8 = 2;
+
 const PATCH_SEC_NOT_SUPPORT: u32 = 0xffff_ffff;
 const PATCH_SEC_TYPE_MASK: u32 = 0x0000_ffff;
 const PATCH_SEC_TYPE_INFO: u32 = 0x2;
@@ -318,6 +321,32 @@ impl<'a> RamImage<'a> {
             payload.skip(14)?; // reserved, not required to be zero
         }
         Ok(features)
+    }
+
+    /// Type byte of region `index` (`FW_TYPE_*`).
+    pub fn region_type(&self, index: u8) -> Result<u8> {
+        if index >= self.regions {
+            return Err(Error::Invalid("RAM region index"));
+        }
+        let r = slice_at(
+            self.data,
+            self.table + index as usize * RAM_REGION_SIZE,
+            RAM_REGION_SIZE,
+        )?;
+        Ok(r[25])
+    }
+
+    /// The CLC tables: the first not-downloaded region of type CLC, as
+    /// `mt7921_load_clc` / `mt7925_load_clc` find it. Every region before it
+    /// must lie inside the payload.
+    pub fn clc(&self) -> Result<Option<Region<'a>>> {
+        for i in 0..self.regions {
+            let region = self.region(i)?;
+            if !region.download && self.region_type(i)? == FW_TYPE_CLC {
+                return Ok(Some(region));
+            }
+        }
+        Ok(None)
     }
 
     /// Start address for the "start firmware" command: the last region with
@@ -754,6 +783,42 @@ mod tests {
         assert!(!region.download);
         assert_eq!(img.override_addr(), Ok(0x9000_0000));
         assert_eq!(img.start_option(), Ok(FW_START_OVERRIDE));
+    }
+
+    #[test]
+    fn clc_region_lookup() {
+        for (name, index, offset, len) in [
+            ("mwx-mt7961_ram_code_1", 4, 705_792, 91_120),
+            ("mwx-mt7922_ram_code_1", 5, 770_896, 247_376),
+        ] {
+            let data = firmware(name);
+            let img = RamImage::parse(&data).unwrap();
+            assert_eq!(img.region_type(index), Ok(FW_TYPE_CLC), "{name}");
+            let clc = img.clc().unwrap().unwrap();
+            assert_eq!((clc.offset, clc.data.len()), (offset, len), "{name}");
+            assert!(img.region_type(img.regions).is_err());
+        }
+
+        // A downloaded region of type CLC is not it; a NON_DL one is.
+        let mut d = vec![0u8; 12];
+        for (len, feature, ty) in [(4u32, 0, FW_TYPE_CLC), (8, FW_FEATURE_NON_DL, FW_TYPE_CLC)] {
+            let mut r = [0u8; RAM_REGION_SIZE];
+            r[20..24].copy_from_slice(&len.to_le_bytes());
+            r[24] = feature;
+            r[25] = ty;
+            d.extend_from_slice(&r);
+        }
+        let mut t = [0u8; RAM_TRAILER_SIZE];
+        t[2] = 2;
+        d.extend_from_slice(&t);
+        let clc = RamImage::parse(&d).unwrap().clc().unwrap().unwrap();
+        assert_eq!((clc.offset, clc.data.len()), (4, 8));
+        // No CLC region; a region past the payload before it is an error.
+        let n = 12 + RAM_REGION_SIZE + 25;
+        d[n] = 0;
+        assert_eq!(RamImage::parse(&d).unwrap().clc(), Ok(None));
+        d[12 + 20] = 100;
+        assert!(RamImage::parse(&d).unwrap().clc().is_err());
     }
 
     #[test]

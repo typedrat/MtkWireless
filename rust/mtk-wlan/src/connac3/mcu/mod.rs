@@ -7,6 +7,11 @@
 //! TLV is written zero-filled at its Linux struct size and its fields are
 //! set by offset, so a layout is reviewable against the Linux struct.
 
+pub mod events;
+pub mod power;
+pub mod roc;
+pub mod scan;
+
 use mtk_common::bytes::{le16_at, Reader, Writer};
 use mtk_common::{Error, Result};
 
