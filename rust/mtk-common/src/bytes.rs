@@ -146,6 +146,32 @@ impl<'a> Writer<'a> {
     pub fn be16(&mut self, v: u16) -> Result<()> {
         self.put(&v.to_be_bytes())
     }
+
+    /// Overwrites bytes already written, e.g. a count in a header.
+    pub fn patch(&mut self, offset: usize, bytes: &[u8]) -> Result<()> {
+        let end = offset
+            .checked_add(bytes.len())
+            .filter(|&e| e <= self.len)
+            .ok_or(Error::Truncated {
+                offset,
+                need: bytes.len(),
+            })?;
+        self.buf[offset..end].copy_from_slice(bytes);
+        Ok(())
+    }
+
+    /// Appends `n` zero bytes and returns them for in-place filling.
+    pub fn reserve(&mut self, n: usize) -> Result<&mut [u8]> {
+        let room = self.buf.len() - self.len;
+        if n > room {
+            return Err(Error::Overflow { need: n, room });
+        }
+        let start = self.len;
+        self.len += n;
+        let out = &mut self.buf[start..self.len];
+        out.fill(0);
+        Ok(out)
+    }
 }
 
 #[cfg(test)]
@@ -186,5 +212,18 @@ mod tests {
         assert_eq!(w.le16(1), Err(Error::Overflow { need: 2, room: 1 }));
         w.u8(7).unwrap();
         assert_eq!(w.written(), &[0xef, 0xbe, 7]);
+    }
+
+    #[test]
+    fn reserve_zeroes_and_bounds() {
+        let mut buf = [0xff; 4];
+        let mut w = Writer::new(&mut buf);
+        w.reserve(3).unwrap()[1] = 9;
+        assert_eq!(w.reserve(2), Err(Error::Overflow { need: 2, room: 1 }));
+        assert_eq!(w.written(), &[0, 9, 0]);
+        w.patch(1, &[5, 6]).unwrap();
+        assert!(w.patch(2, &[1, 2]).is_err());
+        assert!(w.patch(usize::MAX, &[1]).is_err());
+        assert_eq!(w.written(), &[0, 5, 6]);
     }
 }
