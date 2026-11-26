@@ -23,4 +23,8 @@ fi
 RUSTUP="$(command -v rustup || echo "$HOME/.cargo/bin/rustup")"
 (cd rust && "$RUSTUP" install)
 
+if ! compgen -G 'firmware/bt/BT_RAM_CODE_MT6639_*' >/dev/null; then
+    echo "MT7927 Bluetooth firmware missing: run scripts/fetch-bt-firmware.py"
+fi
+
 echo "dependencies ready (Lilu ${LILU_VERSION})"
