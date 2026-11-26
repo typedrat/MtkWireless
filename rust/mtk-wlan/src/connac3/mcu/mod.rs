@@ -10,6 +10,8 @@
 use mtk_common::bytes::{le16_at, Reader, Writer};
 use mtk_common::{Error, Result};
 
+pub mod sta;
+
 /// Unified command ids (`MCU_UNI_CMD_*`).
 pub mod cid {
     pub const DEV_INFO_UPDATE: u16 = 0x01;
