@@ -1,4 +1,4 @@
-//! MediaTek USB Bluetooth core (MT7921 / MT7922): chip identification,
+//! MediaTek USB Bluetooth core (MT7921 / MT7922 / MT7925 / MT7927): chip identification,
 //! ROM patch download over WMT, and the HCI rewrites that make bluetoothd
 //! work with these controllers.
 #![cfg_attr(not(test), no_std)]

@@ -130,8 +130,9 @@ void rustLog(const char *msg)
     BTLog("%s\n", msg);
 }
 
-mtk_bt_transport makeTransport(USBDeviceController *controller)
+mtk_bt_transport makeTransport(USBDeviceController *controller, IOUSBHostDevice *device)
 {
+    const auto *desc = device->getDeviceDescriptor();
     return {
         .ctx = controller,
         .reg_read = regRead,
@@ -142,6 +143,8 @@ mtk_bt_transport makeTransport(USBDeviceController *controller)
         .sleep_ms = sleepMs,
         .fw_load = fwLoad,
         .fw_release = fwRelease,
+        .usb_vendor = USBToHost16(desc->idVendor),
+        .usb_product = USBToHost16(desc->idProduct),
     };
 }
 
@@ -228,7 +231,7 @@ bool MtkWirelessBTLoader::bringUp(char *firmware, size_t len)
         BTLog("USB setup failed\n");
         return false;
     }
-    const mtk_bt_transport transport = makeTransport(m_usb);
+    const mtk_bt_transport transport = makeTransport(m_usb, m_device);
     mtk_bt_setup_info info {};
     int32_t ret = mtk_bt_setup(&transport, &info);
     if (ret != 0) {
@@ -395,7 +398,7 @@ void MtkWirelessBTLoader::powerOffController(IOOptionBits specifier)
     auto *controller = new USBDeviceController;
     if (controller && controller->init(this, m_device) && controller->findInterface()) {
         controller->setCommandTimeout(kShutdownCommandTimeout);
-        const mtk_bt_transport transport = makeTransport(controller);
+        const mtk_bt_transport transport = makeTransport(controller, m_device);
         int32_t ret = mtk_bt_enable(&transport, false);
         BTLog("%s: FUNC_CTRL off %s (%d)\n", what, ret == 0 ? "done" : "failed", ret);
     } else {

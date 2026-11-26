@@ -1,5 +1,6 @@
 //! Controller bring-up: chip id, ROM patch download, endpoint reset and
-//! Bluetooth enable. Mirrors Linux `btmtk_usb_setup` for MT7922/MT7961.
+//! Bluetooth enable. Mirrors Linux `btmtk_usb_setup` for MT7922/MT7961,
+//! MT7925 and MT6639.
 //!
 //! All USB access goes through [`Transport`], so the sequence runs unchanged
 //! against the kext's USB device or a test double.
@@ -16,6 +17,7 @@ const REG_FW_VERSION: u32 = 0x8002_1004;
 const REG_FW_FLAVOR: u32 = 0x7001_0020;
 pub const MTK_BT_MISC: u32 = 0x7000_2510;
 pub const MTK_BT_SUBSYS_RST: u32 = 0x7000_2610;
+pub const MTK_BT_RESET_REG_CONNV3: u32 = 0x7002_8610;
 pub const MTK_UDMA_INT_STA_BT: u32 = 0x7400_0024;
 pub const MTK_UDMA_INT_STA_BT1: u32 = 0x7400_0308;
 pub const MTK_BT_WDT_STATUS: u32 = 0x7400_03A0;
@@ -56,6 +58,8 @@ pub trait Transport {
     /// Decompressed firmware image by file name.
     fn load_firmware(&mut self, name: &str) -> Option<Self::Firmware>;
     fn log(&mut self, args: fmt::Arguments<'_>);
+    /// USB idVendor and idProduct of the device.
+    fn usb_id(&self) -> (u16, u16);
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -76,6 +80,7 @@ pub enum SetupError {
     Wmt(mtk_common::Error),
     UnexpectedStatus { section: u32, status: Status },
     SemaphoreTimeout { section: u32 },
+    ResetNoDevId,
 }
 
 impl SetupError {
@@ -89,6 +94,7 @@ impl SetupError {
             SetupError::Wmt(_) => -5,
             SetupError::UnexpectedStatus { .. } => -6,
             SetupError::SemaphoreTimeout { .. } => -7,
+            SetupError::ResetNoDevId => -8,
         }
     }
 }
@@ -161,6 +167,16 @@ fn setup_once<T: Transport>(t: &mut T) -> Result<SetupInfo, SetupError> {
         t,
         "dev_id=0x{dev_id:04x} fw_version=0x{fw_version:08x} fw_flavor={fw_flavor}"
     );
+    if dev_id == 0 {
+        let (vendor, product) = t.usb_id();
+        if let Some(id) = Chip::zero_dev_id_fallback(vendor, product) {
+            tlog!(
+                t,
+                "dev_id=0 on {vendor:04x}:{product:04x}, using 0x{id:04x}"
+            );
+            dev_id = id;
+        }
+    }
 
     let Some(chip) = Chip::from_dev_id(dev_id) else {
         tlog!(t, "unsupported MediaTek hardware variant 0x{dev_id:08x}");
@@ -169,8 +185,12 @@ fn setup_once<T: Transport>(t: &mut T) -> Result<SetupInfo, SetupError> {
     let firmware = FirmwareName::new(chip, fw_version, fw_flavor);
     tlog!(t, "firmware file {}", firmware.as_str());
 
-    if let Err(e) = download_patch(t, firmware.as_str()) {
+    if let Err(e) = download_patch(t, chip, firmware.as_str()) {
         tlog!(t, "patch download failed: {e:?}");
+        // Nothing was sent, and a reset cannot make the file appear.
+        if e == SetupError::FirmwareMissing {
+            return Err(e);
+        }
         if let Err(r) = subsystem_reset(t, chip) {
             tlog!(t, "subsystem reset failed: {r:?}");
         }
@@ -214,8 +234,11 @@ fn wmt_sync<T: Transport>(
     wmt::parse_event(event, op).map_err(SetupError::Wmt)
 }
 
-fn download_patch<T: Transport>(t: &mut T, name: &str) -> Result<(), SetupError> {
-    let fw = t.load_firmware(name).ok_or(SetupError::FirmwareMissing)?;
+fn download_patch<T: Transport>(t: &mut T, chip: Chip, name: &str) -> Result<(), SetupError> {
+    let Some(fw) = t.load_firmware(name) else {
+        tlog!(t, "firmware {name} unavailable");
+        return Err(SetupError::FirmwareMissing);
+    };
     let image = PatchImage::parse(fw.as_ref()).map_err(SetupError::FirmwareInvalid)?;
     let built = &image.build_time;
     let built = core::str::from_utf8(&built[..built.iter().position(|&b| b == 0).unwrap_or(16)])
@@ -231,6 +254,15 @@ fn download_patch<T: Transport>(t: &mut T, name: &str) -> Result<(), SetupError>
     for section in image.sections() {
         let section = section.map_err(SetupError::FirmwareInvalid)?;
         if section.data.is_empty() {
+            continue;
+        }
+        if chip.bluetooth_sections_only() && !section.is_bluetooth() {
+            tlog!(
+                t,
+                "section {} skipped, dl mode 0x{:08x}",
+                section.index,
+                section.dl_mode
+            );
             continue;
         }
         if !send_section_header(t, section.index, section.header)? {
@@ -291,6 +323,26 @@ fn send_section_header<T: Transport>(
 /// Bluetooth subsystem reset (Linux `btmtk_usb_subsys_reset`).
 pub fn subsystem_reset<T: Transport>(t: &mut T, chip: Chip) -> Result<(), SetupError> {
     match chip {
+        Chip::Mt7925 | Chip::Mt6639 => {
+            let v = io("reset read", t.uhw_read(MTK_BT_RESET_REG_CONNV3))?;
+            io(
+                "reset write",
+                t.uhw_write(MTK_BT_RESET_REG_CONNV3, v | 1 << 5),
+            )?;
+            let v = io("reset read", t.uhw_read(MTK_BT_RESET_REG_CONNV3))?;
+            io(
+                "reset write",
+                t.uhw_write(MTK_BT_RESET_REG_CONNV3, (v & 0xffff_00ff) | 1 << 13),
+            )?;
+            io("reset ep opt", t.uhw_write(MTK_EP_RST_OPT, 0x0001_0001))?;
+            let v = io("reset read", t.uhw_read(MTK_BT_RESET_REG_CONNV3))?;
+            io("reset write", t.uhw_write(MTK_BT_RESET_REG_CONNV3, v | 1))?;
+            io("clear udma", t.uhw_write(MTK_UDMA_INT_STA_BT, 0xff))?;
+            io("read udma", t.uhw_read(MTK_UDMA_INT_STA_BT))?;
+            io("clear udma1", t.uhw_write(MTK_UDMA_INT_STA_BT1, 0xff))?;
+            io("read udma1", t.uhw_read(MTK_UDMA_INT_STA_BT1))?;
+            t.sleep_ms(100);
+        }
         Chip::Mt7922 => {
             let v = io("reset read", t.uhw_read(MTK_BT_SUBSYS_RST))?;
             io(
@@ -327,7 +379,12 @@ pub fn subsystem_reset<T: Transport>(t: &mut T, chip: Chip) -> Result<(), SetupE
     if chip == Chip::Mt7922 {
         io("clear udma", t.uhw_write(MTK_UDMA_INT_STA_BT, 0xff))?;
     }
-    io("read dev id after reset", t.reg_read(MTK_BT_READ_DEV_ID))?;
+    // MT6639 boards whose chip id register always reads 0 are still fine.
+    let dev_id = io("read dev id after reset", t.reg_read(MTK_BT_READ_DEV_ID))?;
+    if dev_id == 0 && chip != Chip::Mt6639 {
+        tlog!(t, "dev_id reads 0 after subsystem reset");
+        return Err(SetupError::ResetNoDevId);
+    }
     Ok(())
 }
 
@@ -335,6 +392,7 @@ pub fn subsystem_reset<T: Transport>(t: &mut T, chip: Chip) -> Result<(), SetupE
 mod tests {
     use super::*;
     use crate::fw::tests::image;
+    use crate::fw::{GLOBAL_DESC_SIZE, HEADER_SIZE, SECTION_MAP_SIZE};
     use std::collections::VecDeque;
     use std::string::String;
     use std::vec::Vec;
@@ -356,6 +414,9 @@ mod tests {
         dev_id: u32,
         fw_version: u32,
         flavor_reg: u32,
+        /// `dev_id` read back after a subsystem reset.
+        reset_dev_id: Option<u32>,
+        usb_id: (u16, u16),
         firmware: Option<Vec<u8>>,
         header_replies: VecDeque<u8>,
         /// Event read per `hci` call (default: HCI_Reset Command Complete);
@@ -371,6 +432,8 @@ mod tests {
                 dev_id,
                 fw_version: 1,
                 flavor_reg: 0,
+                reset_dev_id: None,
+                usb_id: (0x0e8d, 0x0608),
                 firmware,
                 header_replies: VecDeque::new(),
                 hci_events: VecDeque::new(),
@@ -397,7 +460,18 @@ mod tests {
             self.calls.push(Call::RegRead(reg));
             Ok(match reg {
                 REG_INITIAL_DEV_ID => 0,
-                MTK_BT_READ_DEV_ID => self.dev_id,
+                MTK_BT_READ_DEV_ID => {
+                    let reset = self.calls.iter().any(|c| {
+                        matches!(
+                            c,
+                            Call::UhwWrite(MTK_BT_SUBSYS_RST | MTK_BT_RESET_REG_CONNV3, _)
+                        )
+                    });
+                    match self.reset_dev_id {
+                        Some(id) if reset => id,
+                        _ => self.dev_id,
+                    }
+                }
                 REG_FW_VERSION => self.fw_version,
                 REG_FW_FLAVOR => self.flavor_reg,
                 _ => return Err(IoError(-536870206)),
@@ -455,6 +529,36 @@ mod tests {
         fn log(&mut self, args: fmt::Arguments<'_>) {
             self.logs.push(std::format!("{args}"));
         }
+
+        fn usb_id(&self) -> (u16, u16) {
+            self.usb_id
+        }
+    }
+
+    /// Sets each section's `dlmodecrctype`.
+    fn with_dl_modes(mut data: Vec<u8>, modes: &[u32]) -> Vec<u8> {
+        for (i, mode) in modes.iter().enumerate() {
+            let at = HEADER_SIZE + GLOBAL_DESC_SIZE + SECTION_MAP_SIZE * i + 32;
+            data[at..at + 4].copy_from_slice(&mode.to_le_bytes());
+        }
+        data
+    }
+
+    /// Indices of the sections whose data was sent, from the header marker
+    /// `image` puts in each map.
+    fn sent_sections(t: &Fake) -> Vec<u8> {
+        let cmds = t.wmt_commands();
+        cmds.windows(2)
+            .filter(|w| w[0][4] == 1 && w[0][7] == 0 && w[1][4] == 1 && w[1][7] != 0)
+            .map(|w| w[0][9] - 0xA0)
+            .collect()
+    }
+
+    fn shipped_firmware(name: &str) -> Option<Vec<u8>> {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../firmware/bt")
+            .join(name);
+        std::fs::read(path).ok()
     }
 
     #[test]
@@ -553,8 +657,8 @@ mod tests {
             Err(SetupError::FirmwareInvalid(_))
         ));
         assert_eq!(
-            setup(&mut Fake::new(0x7925, None)),
-            Err(SetupError::Unsupported { dev_id: 0x7925 })
+            setup(&mut Fake::new(0x7927, None)),
+            Err(SetupError::Unsupported { dev_id: 0x7927 })
         );
     }
 
@@ -612,6 +716,178 @@ mod tests {
         assert!(setup(&mut t).is_ok());
         assert_eq!(downloads(&t), 2);
         assert!(t.logs.last().unwrap().contains("still does not answer"));
+    }
+
+    #[test]
+    fn mt6639_zero_dev_id_on_known_usb_id_downloads_bluetooth_sections_only() {
+        let fw = with_dl_modes(
+            image(&[&[1; 10], &[2; 10], &[], &[4; 10], &[5; 10]]),
+            &[0x0000_0101, 0x0080_0100, 0, 0x0001_0101, 0x0002_0100],
+        );
+        let mut t = Fake::new(0, Some(fw));
+        t.usb_id = (0x0489, 0xe110);
+        t.fw_version = 0;
+        let info = setup(&mut t).unwrap();
+        assert_eq!((info.chip, info.dev_id), (Chip::Mt6639, 0x6639));
+        assert_eq!(info.firmware.as_str(), "BT_RAM_CODE_MT6639_2_1_hdr.bin");
+        assert_eq!(sent_sections(&t), [0, 3]);
+        // Skipped sections are not announced either.
+        let headers = t
+            .wmt_commands()
+            .iter()
+            .filter(|c| c[4] == 1 && c[7] == 0)
+            .count();
+        assert_eq!(headers, 2);
+        assert!(t.logs.iter().any(|l| l.contains("using 0x6639")));
+    }
+
+    #[test]
+    fn zero_dev_id_on_other_usb_id_is_unsupported() {
+        let mut t = Fake::new(0, Some(image(&[&[1]])));
+        t.usb_id = (0x0489, 0xe111);
+        assert_eq!(setup(&mut t), Err(SetupError::Unsupported { dev_id: 0 }));
+        assert!(!t.calls.iter().any(|c| matches!(c, Call::Load(_))));
+    }
+
+    #[test]
+    fn mt6639_register_id_needs_no_usb_fallback() {
+        let fw = with_dl_modes(image(&[&[1]]), &[0x101]);
+        let mut t = Fake::new(0x6639, Some(fw));
+        t.usb_id = (0x0e8d, 0x6639);
+        assert_eq!(setup(&mut t).unwrap().chip, Chip::Mt6639);
+    }
+
+    #[test]
+    fn mt7925_downloads_every_section() {
+        let fw = with_dl_modes(image(&[&[1; 10], &[2; 10]]), &[0x101, 0x0002_0100]);
+        let mut t = Fake::new(0x7925, Some(fw));
+        t.fw_version = 0;
+        let info = setup(&mut t).unwrap();
+        assert_eq!(info.firmware.as_str(), "BT_RAM_CODE_MT7925_1_1_hdr.bin");
+        assert_eq!(sent_sections(&t), [0, 1]);
+    }
+
+    #[test]
+    fn skipped_section_out_of_range_is_still_rejected() {
+        for (offset, size) in [(u32::MAX, 16u32), (0x100, u32::MAX)] {
+            let mut fw = with_dl_modes(image(&[&[1; 10], &[2; 10]]), &[0x101, 0x0080_0100]);
+            let map = HEADER_SIZE + GLOBAL_DESC_SIZE + SECTION_MAP_SIZE;
+            fw[map + 4..map + 8].copy_from_slice(&offset.to_le_bytes());
+            fw[map + 16..map + 20].copy_from_slice(&size.to_le_bytes());
+            let mut t = Fake::new(0x6639, Some(fw));
+            assert!(matches!(setup(&mut t), Err(SetupError::FirmwareInvalid(_))));
+            assert!(
+                !t.calls
+                    .iter()
+                    .any(|c| matches!(c, Call::Wmt(w) if w[4] == 6))
+            );
+        }
+    }
+
+    #[test]
+    fn missing_firmware_does_not_reset_subsystem() {
+        let mut t = Fake::new(0x6639, None);
+        t.fw_version = 0;
+        assert_eq!(setup(&mut t), Err(SetupError::FirmwareMissing));
+        assert!(!t.calls.iter().any(|c| matches!(c, Call::UhwWrite(..))));
+        assert!(
+            t.logs
+                .iter()
+                .any(|l| l.contains("BT_RAM_CODE_MT6639_2_1_hdr.bin unavailable"))
+        );
+    }
+
+    #[test]
+    fn mt7925_and_mt6639_reset_sequence() {
+        for chip in [Chip::Mt7925, Chip::Mt6639] {
+            let mut t = Fake::new(chip.dev_id().into(), None);
+            subsystem_reset(&mut t, chip).unwrap();
+            assert_eq!(
+                t.calls[..13],
+                [
+                    Call::UhwRead(MTK_BT_RESET_REG_CONNV3),
+                    Call::UhwWrite(MTK_BT_RESET_REG_CONNV3, 1 << 5),
+                    Call::UhwRead(MTK_BT_RESET_REG_CONNV3),
+                    Call::UhwWrite(MTK_BT_RESET_REG_CONNV3, 1 << 13),
+                    Call::UhwWrite(MTK_EP_RST_OPT, 0x0001_0001),
+                    Call::UhwRead(MTK_BT_RESET_REG_CONNV3),
+                    Call::UhwWrite(MTK_BT_RESET_REG_CONNV3, 1),
+                    Call::UhwWrite(MTK_UDMA_INT_STA_BT, 0xff),
+                    Call::UhwRead(MTK_UDMA_INT_STA_BT),
+                    Call::UhwWrite(MTK_UDMA_INT_STA_BT1, 0xff),
+                    Call::UhwRead(MTK_UDMA_INT_STA_BT1),
+                    Call::Sleep(100),
+                    Call::UhwRead(MTK_BT_MISC),
+                ]
+            );
+            assert_eq!(t.calls.last(), Some(&Call::RegRead(MTK_BT_READ_DEV_ID)));
+            assert!(
+                !t.calls
+                    .iter()
+                    .any(|c| matches!(c, Call::UhwWrite(MTK_BT_SUBSYS_RST, _)))
+            );
+        }
+    }
+
+    #[test]
+    fn reset_read_back_of_zero_is_accepted_only_for_mt6639() {
+        let mut t = Fake::new(0x6639, None);
+        t.reset_dev_id = Some(0);
+        assert_eq!(subsystem_reset(&mut t, Chip::Mt6639), Ok(()));
+        for chip in [Chip::Mt7925, Chip::Mt7922, Chip::Mt7961] {
+            let mut t = Fake::new(chip.dev_id().into(), None);
+            t.reset_dev_id = Some(0);
+            assert_eq!(subsystem_reset(&mut t, chip), Err(SetupError::ResetNoDevId));
+        }
+    }
+
+    #[test]
+    fn mt6639_with_zero_dev_id_survives_the_hci_retry_reset() {
+        let fw = with_dl_modes(image(&[&[1]]), &[0x101]);
+        let mut t = Fake::new(0, Some(fw));
+        t.usb_id = (0x13d3, 0x3588);
+        t.reset_dev_id = Some(0);
+        t.hci_events = [None].into();
+        assert_eq!(setup(&mut t).unwrap().dev_id, 0x6639);
+        assert_eq!(downloads(&t), 2);
+    }
+
+    #[test]
+    fn shipped_mt7925_image_downloads_every_nonempty_section() {
+        let fw = shipped_firmware("BT_RAM_CODE_MT7925_1_1_hdr.bin").expect("MT7925 firmware");
+        let img = PatchImage::parse(&fw).unwrap();
+        let nonempty = img
+            .sections()
+            .filter(|s| !s.unwrap().data.is_empty())
+            .count();
+        assert_eq!((img.section_count, nonempty), (5, 3));
+        let mut t = Fake::new(0x7925, Some(fw));
+        t.fw_version = 0;
+        setup(&mut t).unwrap();
+        assert_eq!(downloads(&t), 3);
+    }
+
+    /// The MT6639 image is not in the repository; checked when present.
+    #[test]
+    fn local_mt6639_image_selects_five_of_nine_sections() {
+        let Some(fw) = shipped_firmware("BT_RAM_CODE_MT6639_2_1_hdr.bin") else {
+            std::eprintln!("BT_RAM_CODE_MT6639_2_1_hdr.bin absent, skipped");
+            return;
+        };
+        let img = PatchImage::parse(&fw).unwrap();
+        let picked: Vec<u32> = img
+            .sections()
+            .map(Result::unwrap)
+            .filter(|s| !s.data.is_empty() && s.is_bluetooth())
+            .map(|s| s.index)
+            .collect();
+        assert_eq!(img.section_count, 9);
+        assert_eq!(picked, [0, 1, 2, 3, 4]);
+        let mut t = Fake::new(0, Some(fw));
+        t.usb_id = (0x0489, 0xe110);
+        t.fw_version = 0;
+        setup(&mut t).unwrap();
+        assert_eq!(downloads(&t), 5);
     }
 
     #[test]

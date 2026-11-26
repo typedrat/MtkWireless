@@ -44,6 +44,9 @@ pub struct MtkBtTransport {
         len: *mut usize,
     ) -> *const c_void,
     pub fw_release: unsafe extern "C" fn(ctx: *mut c_void, handle: *const c_void),
+    /// Device descriptor idVendor/idProduct, host byte order.
+    pub usb_vendor: u16,
+    pub usb_product: u16,
 }
 
 #[repr(C)]
@@ -159,6 +162,10 @@ impl<'a> Transport for CTransport<'a> {
 
     fn log(&mut self, args: fmt::Arguments<'_>) {
         klog!("{args}");
+    }
+
+    fn usb_id(&self) -> (u16, u16) {
+        (self.0.usb_vendor, self.0.usb_product)
     }
 }
 

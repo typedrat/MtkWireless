@@ -7,8 +7,8 @@
 //! 0x20  global descriptor (64): patch_ver sub_sys feature_opt section_num ...
 //! 0x60  section maps, 64 bytes each:
 //!       +0 sectype  +4 secoffset  +8 secsize  +12 bin_info_spec (52 bytes,
-//!       dlsize at +16), the 52 bytes after the common part are sent to the
-//!       controller as the section's WMT download header
+//!       dlsize at +16, dlmodecrctype at +32), the 52 bytes after the common
+//!       part are sent to the controller as the section's WMT download header
 //! ```
 
 use mtk_common::bytes::{le16_at, le32_at, slice_at};
@@ -18,6 +18,9 @@ pub const HEADER_SIZE: usize = 32;
 pub const GLOBAL_DESC_SIZE: usize = 64;
 pub const SECTION_MAP_SIZE: usize = 64;
 const SECTION_MAP_COMMON_SIZE: usize = 12;
+const DL_MODE_OFFSET: usize = 32;
+/// Low byte of `dlmodecrctype` for a Bluetooth section.
+const DL_MODE_BLUETOOTH: u32 = 0x01;
 /// Bytes of the section map sent before the section data.
 pub const SECTION_HEADER_SIZE: usize = 52;
 const SECTIONS_OFFSET: usize = HEADER_SIZE + GLOBAL_DESC_SIZE;
@@ -38,6 +41,14 @@ pub struct Section<'a> {
     pub header: &'a [u8],
     /// Data to download; empty when the section has nothing to send.
     pub data: &'a [u8],
+    /// `dlmodecrctype`.
+    pub dl_mode: u32,
+}
+
+impl Section<'_> {
+    pub const fn is_bluetooth(&self) -> bool {
+        self.dl_mode & 0xff == DL_MODE_BLUETOOTH
+    }
 }
 
 impl<'a> PatchImage<'a> {
@@ -112,6 +123,7 @@ fn section_at(data: &[u8], index: u32) -> Result<Section<'_>> {
         index,
         header: &map[SECTION_MAP_COMMON_SIZE..SECTION_MAP_COMMON_SIZE + SECTION_HEADER_SIZE],
         data: slice_at(data, offset, dl_size)?,
+        dl_mode: le32_at(map, DL_MODE_OFFSET)?,
     })
 }
 
@@ -168,6 +180,25 @@ pub(crate) mod tests {
         let img = PatchImage::parse(&data).unwrap();
         assert_eq!(img.sections().filter(|s| s.is_err()).count(), 1);
         assert!(PatchImage::parse(&data[..95]).is_err());
+    }
+
+    #[test]
+    fn dl_mode_marks_bluetooth_sections() {
+        let mut data = image(&[&[1], &[2], &[3]]);
+        for (i, mode) in [0x0001_0101u32, 0x0080_0100, 0x0000_0001]
+            .into_iter()
+            .enumerate()
+        {
+            let at = SECTIONS_OFFSET + SECTION_MAP_SIZE * i + DL_MODE_OFFSET;
+            data[at..at + 4].copy_from_slice(&mode.to_le_bytes());
+        }
+        let img = PatchImage::parse(&data).unwrap();
+        let bt: Vec<_> = img.sections().map(|s| s.unwrap().is_bluetooth()).collect();
+        assert_eq!(bt, [true, false, true]);
+        // dl_mode is part of the header sent to the controller.
+        let s = img.sections().next().unwrap().unwrap();
+        assert_eq!(s.dl_mode, 0x0001_0101);
+        assert_eq!(s.header[DL_MODE_OFFSET - SECTION_MAP_COMMON_SIZE], 0x01);
     }
 
     #[test]

@@ -78,6 +78,12 @@ scripts/test-wifi-roam.py   # WCL roaming wire formats
 - `firmware/wifi/*`: extracted from SimpleMtkWlan's `FwBinary.cpp`.
 - `firmware/bt/*.bin`: embedded by `scripts/embed_firmware.py` (zlib +
   `.incbin`) into `build/gen/bt`.
+  `BT_RAM_CODE_MT6639_2_1_hdr.bin` (MT7927) is gitignored, not committed:
+  it comes from ASUS's Windows driver, redistribution licence unknown.
+  Without it MT6639 setup fails with `FirmwareMissing` (no subsystem
+  reset). That image also holds non-Bluetooth sections; only those with
+  `dlmodecrctype & 0xff == 1` are sent (`Chip::bluetooth_sections_only`),
+  the others hang the chip until a power cut.
 
 ## Wi-Fi + AWDL coexistence (do not regress)
 

@@ -34,6 +34,9 @@ typedef struct mtk_bt_transport {
     /* Decompressed firmware by file name; returns a handle or NULL. */
     const void *(*fw_load)(void *ctx, const char *name, const uint8_t **data, size_t *len);
     void (*fw_release)(void *ctx, const void *handle);
+    /* Device descriptor idVendor/idProduct, host byte order. */
+    uint16_t usb_vendor;
+    uint16_t usb_product;
 } mtk_bt_transport;
 
 typedef struct mtk_bt_setup_info {
