@@ -40,20 +40,7 @@ pub mod tag {
     pub const HDR_TRANS: u16 = 0x2b;
 }
 
-/// Connac3 cipher ids (`CONNAC3_CIPHER_*`).
-pub mod cipher {
-    pub const NONE: u8 = 0;
-    pub const WEP40: u8 = 1;
-    pub const TKIP: u8 = 2;
-    pub const AES_CCMP: u8 = 4;
-    pub const WEP104: u8 = 5;
-    pub const BIP_CMAC_128: u8 = 6;
-    pub const WEP128: u8 = 7;
-    pub const WAPI: u8 = 8;
-    pub const CCMP_256: u8 = 10;
-    pub const GCMP: u8 = 11;
-    pub const GCMP_256: u8 = 12;
-}
+pub use super::cipher;
 
 pub const STA_REQ_HDR_LEN: usize = 8;
 const BASIC_LEN: usize = 20;

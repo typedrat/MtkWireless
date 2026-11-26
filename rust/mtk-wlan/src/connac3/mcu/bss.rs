@@ -116,20 +116,7 @@ const PHY_TYPE_OFDM_INDEX: u16 = 3;
 const HR_DSSS_ERP_BASIC_RATE: u16 = 0x000f;
 const OFDM_BASIC_RATE: u16 = 1 << 6 | 1 << 8 | 1 << 10;
 
-/// Pairwise cipher ids (`enum connac3_mcu_cipher_type`).
-pub mod cipher {
-    pub const NONE: u8 = 0;
-    pub const WEP40: u8 = 1;
-    pub const TKIP: u8 = 2;
-    pub const AES_CCMP: u8 = 4;
-    pub const WEP104: u8 = 5;
-    pub const BIP_CMAC_128: u8 = 6;
-    pub const WEP128: u8 = 7;
-    pub const WAPI: u8 = 8;
-    pub const CCMP_256: u8 = 10;
-    pub const GCMP: u8 = 11;
-    pub const GCMP_256: u8 = 12;
-}
+pub use super::cipher;
 
 const MODE_OPEN: u8 = 0;
 const MODE_SHARED: u8 = 1;

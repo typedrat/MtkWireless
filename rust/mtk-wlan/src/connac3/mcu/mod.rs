@@ -41,6 +41,21 @@ pub mod cid {
     pub const RADIO_STATUS: u16 = 0x80;
 }
 
+/// Cipher ids (`enum connac3_mcu_cipher_type`).
+pub mod cipher {
+    pub const NONE: u8 = 0;
+    pub const WEP40: u8 = 1;
+    pub const TKIP: u8 = 2;
+    pub const AES_CCMP: u8 = 4;
+    pub const WEP104: u8 = 5;
+    pub const BIP_CMAC_128: u8 = 6;
+    pub const WEP128: u8 = 7;
+    pub const WAPI: u8 = 8;
+    pub const CCMP_256: u8 = 10;
+    pub const GCMP: u8 = 11;
+    pub const GCMP_256: u8 = 12;
+}
+
 /// Unified event ids (`MCU_UNI_EVENT_*`), the `eid` of an event.
 pub mod eid {
     pub const RESULT: u8 = 0x01;
