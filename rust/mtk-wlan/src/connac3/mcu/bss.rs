@@ -207,15 +207,7 @@ impl Width {
     }
 }
 
-/// Secondary channel offset from control and center channel: 1 above
-/// (SCA), 3 below (SCB), 0 none.
-pub(crate) fn sco(control: u8, center: u8) -> u8 {
-    match control.cmp(&center) {
-        core::cmp::Ordering::Less => 1,
-        core::cmp::Ordering::Greater => 3,
-        core::cmp::Ordering::Equal => 0,
-    }
-}
+pub(crate) use super::roc::sco;
 
 fn written(w: &Writer, start: usize) -> Result<usize> {
     Ok(w.len() - start)
