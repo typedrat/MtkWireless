@@ -921,6 +921,7 @@ struct mwx_softc {
 	bool			sc_c3_remap_l1_saved;
 	bool			sc_c3_remap_l2_saved;
 	uint32_t		sc_c3_unhandled_events;
+	uint32_t		sc_c3_rx_ccmp_frag;
 	uint8_t			sc_c3_last_unhandled_eid;
 };
 
@@ -1189,6 +1190,7 @@ int		mwx_mcu_fw_pmctrl(struct mwx_softc *);
 int		mwx_mcu_drv_pmctrl(struct mwx_softc *);
 int		mwx_wfsys_reset(struct mwx_softc *sc);
 uint32_t	mwx_reg_addr(struct mwx_softc *, uint32_t);
+static void	mwx_c3_mac_add_txs(struct mwx_softc *, const uint8_t *);
 int		mwx_init_hardware(struct mwx_softc *);
 int		mt7921_mcu_init(struct mwx_softc *);
 int		mwx_load_firmware(struct mwx_softc *);
@@ -4604,8 +4606,11 @@ mwx_dma_rx_process(struct mwx_softc *sc, struct mbuf_list *ml)
 		data = mtod(m, uint32_t *);
 		/* MtkWireless: classified in Rust, which also rejects packets
 		 * too short to hold the first dword. */
-		if (!mtk_wlan_rx_classify(mtod(m, const uint8_t *), mbuf_len(m),
-		    &type, &flag, &rxd)) {
+		if (!(mwx_is_connac3(sc) ?
+		    mtk_wlan_c3_rx_classify(mtod(m, const uint8_t *), mbuf_len(m),
+		    &type, &flag, &rxd) :
+		    mtk_wlan_rx_classify(mtod(m, const uint8_t *), mbuf_len(m),
+		    &type, &flag, &rxd))) {
 			unknown_count++;
 			m_freem(m);
 			continue;
@@ -4621,9 +4626,18 @@ mwx_dma_rx_process(struct mwx_softc *sc, struct mbuf_list *ml)
 			mwx_mac_tx_free(sc, m);
 			break;
 		case PKT_TYPE_TXS: {
-			size_t records = mtk_wlan_txs_records(mbuf_len(m));
-			size_t i;
+			size_t records, i;
 
+			if (mwx_is_connac3(sc)) {
+				records = mtk_wlan_c3_txs_records(mbuf_len(m));
+				for (i = 0; i < records; i++)
+					mwx_c3_mac_add_txs(sc, mtod(m, const uint8_t *) +
+					    MTK_WLAN_C3_TXS_HEADER +
+					    i * MTK_WLAN_C3_TXS_RECORD);
+				m_freem(m);
+				break;
+			}
+			records = mtk_wlan_txs_records(mbuf_len(m));
 			for (i = 0; i < records; i++)
 				mt7921_mac_add_txs(sc, &data[2 + 8 * i]);
 			m_freem(m);
@@ -6737,6 +6751,55 @@ mt7921_mcu_tx_done_event(struct mwx_softc *sc, struct mbuf *m)
  * (mt76_connac2_mac_fill_txs) so getRATE/getMCS report the real link.
  * TXS does not carry the guard interval.
  */
+/*
+ * Connac3 TX status: the rate field moves STBC to bit 14 and widens NSS to
+ * four bits, and WCIDs are 12 bits. Only the BSS node's TX rate is kept.
+ * TODO(connac3): feed the AWDL TX-status observer, which still parses
+ * Connac2 records.
+ */
+static void
+mwx_c3_mac_add_txs(struct mwx_softc *sc, const uint8_t *record)
+{
+	struct ieee80211com *ic = &sc->sc_ic;
+	struct ieee80211_node *ni = ic->ic_bss;
+	mtk_wlan_tx_status st;
+	uint32_t mode, mcs, nss;
+
+	if (!mtk_wlan_c3_txs_parse(record, MTK_WLAN_C3_TXS_RECORD, &st))
+		return;
+	if (st.format > 1 || st.pid < MT_PACKET_ID_FIRST || ni == NULL ||
+	    st.wcid != ((struct mwx_node *)ni)->wcid ||
+	    ic->ic_state != IEEE80211_S_RUN || st.errors != 0)
+		return;
+	mode = (st.rate >> 6) & 0xf;
+	mcs = st.rate & 0x3f;
+	nss = ((st.rate >> 10) & 0xf) + 1;
+	if ((st.rate & (1U << 14)) && nss > 1)
+		nss >>= 1;
+	switch (mode) {
+	case MT_PHY_TYPE_HT:
+	case MT_PHY_TYPE_HT_GF:
+		ni->ni_txmcs = (mcs & 7) + (nss - 1) * 8;
+		break;
+	case MT_PHY_TYPE_VHT:
+		ni->ni_txmcs = mcs & 0xf;
+		ni->ni_vht_ss = nss;
+		break;
+	case MT_PHY_TYPE_HE_SU:
+	case MT_PHY_TYPE_HE_EXT_SU:
+	case MT_PHY_TYPE_HE_TB:
+	case MT_PHY_TYPE_HE_MU:
+		mcs &= 0xf;
+		if (mcs > 11)
+			return;
+		ni->ni_txmcs = mcs;
+		ni->ni_vht_ss = nss;
+		break;
+	default:
+		return;
+	}
+}
+
 void
 mt7921_mac_add_txs(struct mwx_softc *sc, const uint32_t *txs_data)
 {
@@ -8393,6 +8456,73 @@ static void mwx_awdl_strip_deaggregate(struct mbuf *m,uint32_t rxd4)
         m_adj(m,2);
 }
 
+/*
+ * Connac3 RX descriptor (rust/mtk-wlan/src/connac3/rxd.rs). Band 1 is the
+ * 5/6 GHz MAC of a DBDC chip and is accepted. A hardware-decrypted CCMP
+ * fragment arrives without its IV, which net80211's defragmentation would
+ * need; such frames are counted and dropped until that is handled.
+ */
+static int
+mwx_c3_mac_fill_rx(struct mwx_softc *sc, struct mbuf *m,
+    struct ieee80211_rxinfo *rxi)
+{
+	struct ieee80211com *ic = &sc->sc_ic;
+	mtk_wlan_c3_rx_info info;
+	uint32_t drop;
+
+	drop = mtk_wlan_c3_rx_parse(mtod(m, const uint8_t *), mbuf_len(m),
+	    sc->sc_capa.num_streams, sc->sc_capa.antenna_mask, &info);
+	sc->sc_rx_cur_rate = info.rate;
+	if (drop != MTK_WLAN_RX_OK) {
+		int rv = drop == MTK_WLAN_RX_MAX_LEN ? -EINVAL : -1;
+
+		if (drop == MTK_WLAN_RX_ICV) {
+			ic->ic_stats.is_rx_decryptcrc++;
+		} else if (drop == MTK_WLAN_RX_TKIP_MIC) {
+			ic->ic_stats.is_rx_locmicfail++;
+			ieee80211_michael_mic_failure(ic, 0/* XXX */);
+		}
+		if (ic->ic_join_diag.Active && ic->ic_join_diag.AssocRxCount &&
+		    (info.rxd[3] & 0x00030000) == 0x00010000) {
+			auto &d = ic->ic_join_diag;
+			if (drop == MTK_WLAN_RX_AMSDU_ERR) ++d.RxHalDropAmsdu;
+			else if (drop == MTK_WLAN_RX_ICV) ++d.RxHalDropIcv;
+			else ++d.RxHalDropOther;
+			d.RxHalDropLastReason = drop;
+			d.RxHalDropLastRxd1 = info.rxd[1];
+			d.RxHalDropLastRxd2 = info.rxd[2];
+			d.RxHalDropLastRxd3 = info.rxd[3];
+			d.RxHalDropLastAtUS = mtk_join_now();
+		}
+		MWX_RX_DROP_LOG(sc, mtk_wlan_rx_drop_name(drop), rv, info.rxd[0],
+		    info.rxd[1], info.rxd[2], info.rxd[3], info.rxd[4]);
+		return rv;
+	}
+	if (info.ccmp_frag) {
+		sc->sc_c3_rx_ccmp_frag++;
+		return -1;
+	}
+
+	if (info.hw_decrypted)
+		rxi->rxi_flags |= IEEE80211_RXI_HWDEC;
+	if (info.has_rssi)
+		rxi->rxi_rssi = info.rssi;
+
+	m_adj(m, info.hdr_gap);
+	mwx_awdl_strip_deaggregate(m, info.rxd[4]);
+	rxi->rxi_chan = mwx_rxd_chan_idx(info.channel);
+
+	if (rxi->rxi_flags & IEEE80211_RXI_HWDEC) {
+		/* The firmware removed the CCMP IV/MIC; net80211 must not strip
+		 * an IV that is no longer there. */
+		struct ieee80211_frame *wh;
+
+		wh = mtod(m, struct ieee80211_frame *);
+		wh->i_fc[1] &= ~IEEE80211_FC1_PROTECTED;
+	}
+	return 0;
+}
+
 int
 mt7921_mac_fill_rx(struct mwx_softc *sc, struct mbuf *m,
     struct ieee80211_rxinfo *rxi)
@@ -8400,6 +8530,9 @@ mt7921_mac_fill_rx(struct mwx_softc *sc, struct mbuf *m,
 	struct ieee80211com *ic = &sc->sc_ic;
 	mtk_wlan_rx_info info;
 	uint32_t drop;
+
+	if (mwx_is_connac3(sc))
+		return mwx_c3_mac_fill_rx(sc, m, rxi);
 
 	/* MtkWireless: descriptor layout and bounds are checked in Rust
 	 * (rust/mtk-wlan/src/connac2/rxd.rs) before any group is read. */
@@ -9012,6 +9145,38 @@ mt7921_mac_write_txwi(struct mwx_softc *sc, struct mbuf *m,
     }
 }
 
+/*
+ * Connac3 TX-free (version 4): two tokens per dword, with retry count and
+ * status from the station's HEADER word. The completion bookkeeping is the
+ * same as Connac2's; AWDL TX tracing still expects Connac2 entries and is
+ * skipped. m is linear and owned by the caller.
+ */
+static void
+mwx_c3_mac_tx_free(struct mwx_softc *sc, struct mbuf *m)
+{
+	mtk_wlan_c3_tx_free_iter it;
+	mtk_wlan_c3_tx_freed freed;
+	struct mwx_txwi *mt;
+
+	mtk_wlan_c3_tx_free_begin(mtod(m, const uint8_t *), mbuf_len(m), &it);
+	while (mtk_wlan_c3_tx_free_next(&it, &freed)) {
+		if (freed.msdu >= sc->sc_txwi.mt_count)
+			continue;
+		mt = &sc->sc_txwi.mt_data[freed.msdu];
+		if (mt->mt_busy == 0)
+			continue;
+		mtk_join_tx_complete(&sc->sc_ic.ic_join_diag, mt->mt_join_attempt,
+		    mt->mt_join_kind, freed.status, freed.count, freed.raw);
+		if (mt->mt_eapol) {
+			MWX_DEV_LOG(sc, "eapol txfree msdu=%u stat=%u count=%u "
+			    "raw=0x%08x\n", freed.msdu, freed.status, freed.count,
+			    freed.raw);
+			mt->mt_eapol = 0;
+		}
+		mwx_txwi_put(sc, mt);
+	}
+}
+
 void
 mwx_mac_tx_free(struct mwx_softc *sc, struct mbuf *m)
 {
@@ -9025,6 +9190,11 @@ mwx_mac_tx_free(struct mwx_softc *sc, struct mbuf *m)
 
 	if ((m = m_pullup(m, mbuf_pkthdr_len(m))) == NULL)
 		return;
+
+	if (mwx_is_connac3(sc)) {
+		mwx_c3_mac_tx_free(sc, m);
+		goto out;
+	}
 
 	/* MtkWireless: words and PAIR entries are walked in Rust
 	 * (rust/mtk-wlan/src/connac2/event.rs). */
