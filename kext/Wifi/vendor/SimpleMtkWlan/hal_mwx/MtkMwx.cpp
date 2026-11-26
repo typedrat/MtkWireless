@@ -77,6 +77,11 @@ OSDefineMetaClassAndStructors(MtkMwx, MtkHalService)
 #define PCI_PRODUCT_MEDIATEK_MT7921K   0x0608
 #define PCI_PRODUCT_MEDIATEK_MT7922    0x7922
 #define PCI_PRODUCT_MEDIATEK_RZ616     0x0616	/* MT7922 variant; Linux mt7921e loads MT7922 firmware */
+#define PCI_PRODUCT_MEDIATEK_MT7925    0x7925
+#define PCI_PRODUCT_MEDIATEK_RZ717     0x0717	/* MT7925 */
+#define PCI_PRODUCT_MEDIATEK_MT7927    0x7927
+#define PCI_PRODUCT_MEDIATEK_MT6639    0x6639	/* MT7927's Wi-Fi core */
+#define PCI_PRODUCT_MEDIATEK_RZ738     0x0738	/* MT7927 */
 
 #define MWX_LOG(x...) printf("SimpleMtkWlan-mwx: " x)
 #define MWX_DEV_LOG(sc, fmt, args...) \
@@ -275,6 +280,11 @@ static const struct pci_matchid mwx_devices[] = {
 	{ PCI_VENDOR_MEDIATEK, PCI_PRODUCT_MEDIATEK_MT7921K },
 	{ PCI_VENDOR_MEDIATEK, PCI_PRODUCT_MEDIATEK_MT7922 },
 	{ PCI_VENDOR_MEDIATEK, PCI_PRODUCT_MEDIATEK_RZ616 },
+	{ PCI_VENDOR_MEDIATEK, PCI_PRODUCT_MEDIATEK_MT7925 },
+	{ PCI_VENDOR_MEDIATEK, PCI_PRODUCT_MEDIATEK_RZ717 },
+	{ PCI_VENDOR_MEDIATEK, PCI_PRODUCT_MEDIATEK_MT7927 },
+	{ PCI_VENDOR_MEDIATEK, PCI_PRODUCT_MEDIATEK_MT6639 },
+	{ PCI_VENDOR_MEDIATEK, PCI_PRODUCT_MEDIATEK_RZ738 },
 };
 
 /* Keep the OpenBSD DPRINTF path available, but do not enable it by default.
@@ -285,6 +295,10 @@ static const struct pci_matchid mwx_devices[] = {
 #define	MT7921_FIRMWARE_WM	"mwx-mt7961_ram_code_1"
 #define	MT7922_ROM_PATCH	"mwx-mt7922_patch_mcu_1_1_hdr"
 #define	MT7922_FIRMWARE_WM	"mwx-mt7922_ram_code_1"
+#define	MT7925_ROM_PATCH	"WIFI_MT7925_PATCH_MCU_1_1_hdr.bin"
+#define	MT7925_FIRMWARE_WM	"WIFI_RAM_CODE_MT7925_1_1.bin"
+#define	MT7927_ROM_PATCH	"WIFI_MT6639_PATCH_MCU_2_1_hdr.bin"
+#define	MT7927_FIRMWARE_WM	"WIFI_RAM_CODE_MT6639_2_1.bin"
 
 #if NBPFILTER > 0
 struct mwx_rx_radiotap_header {
@@ -523,6 +537,9 @@ struct mwx_awdl_native_tx_table {
 enum mwx_hw_type {
 	MWX_HW_MT7921,
 	MWX_HW_MT7922,
+	/* Connac3: unified MCU commands, Connac3 descriptors. */
+	MWX_HW_MT7925,
+	MWX_HW_MT7927,
 };
 
 struct mwx_setkey_task_arg {
@@ -833,7 +850,35 @@ struct mwx_softc {
 	uint32_t		sc_scan_requests;
 	uint32_t		sc_scan_watchdog_fired;
 
+	/* Connac3 HIF remap windows borrowed by the last register access,
+	 * restored before the next one. */
+	uint32_t		sc_c3_remap_l1;
+	uint32_t		sc_c3_remap_l2;
+	bool			sc_c3_remap_l1_saved;
+	bool			sc_c3_remap_l2_saved;
 };
+
+static inline bool
+mwx_is_connac3(const struct mwx_softc *sc)
+{
+	return sc->sc_hwtype == MWX_HW_MT7925 || sc->sc_hwtype == MWX_HW_MT7927;
+}
+
+static inline const char *
+mwx_hw_name(const struct mwx_softc *sc)
+{
+	switch (sc->sc_hwtype) {
+	case MWX_HW_MT7921:
+		return "MT7921";
+	case MWX_HW_MT7922:
+		return "MT7922";
+	case MWX_HW_MT7925:
+		return "MT7925";
+	case MWX_HW_MT7927:
+		return "MT7927";
+	}
+	return "MT792x";
+}
 
 const uint8_t mwx_channels_2ghz[] = {
 	1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14
@@ -2922,13 +2967,31 @@ mwx_attach(struct device *parent, struct device *self, void *aux)
 	sc->sc_dmat = pa->pa_dmat;
 	sc->sc_intr_mask = MT_INT_RX_DONE_ALL | MT_INT_TX_DONE_ALL |
 	    MT_INT_MCU_CMD;
-	if (PCI_PRODUCT(pa->pa_id) == PCI_PRODUCT_MEDIATEK_MT7922 ||
-	    PCI_PRODUCT(pa->pa_id) == PCI_PRODUCT_MEDIATEK_RZ616)
+	switch (PCI_PRODUCT(pa->pa_id)) {
+	case PCI_PRODUCT_MEDIATEK_MT7922:
+	case PCI_PRODUCT_MEDIATEK_RZ616:
 		sc->sc_hwtype = MWX_HW_MT7922;
-	else
+		break;
+	case PCI_PRODUCT_MEDIATEK_MT7925:
+	case PCI_PRODUCT_MEDIATEK_RZ717:
+		sc->sc_hwtype = MWX_HW_MT7925;
+		break;
+	case PCI_PRODUCT_MEDIATEK_MT7927:
+	case PCI_PRODUCT_MEDIATEK_MT6639:
+	case PCI_PRODUCT_MEDIATEK_RZ738:
+		sc->sc_hwtype = MWX_HW_MT7927;
+		break;
+	default:
 		sc->sc_hwtype = MWX_HW_MT7921;
-	MWX_DEV_LOG(sc, "attach hardware type=%s\n",
-	    sc->sc_hwtype == MWX_HW_MT7922 ? "MT7922" : "MT7921");
+		break;
+	}
+	MWX_DEV_LOG(sc, "attach hardware type=%s\n", mwx_hw_name(sc));
+	/* Nothing below drives a Connac3 chip yet; refuse rather than run
+	 * Connac2 register and MCU sequences against it. */
+	if (mwx_is_connac3(sc)) {
+		MWX_DEV_LOG(sc, "attach: Connac3 HAL not implemented\n");
+		return false;
+	}
 
 	memtype = pci_mapreg_type(pa->pa_pc, pa->pa_tag, PCI_MAPREG_START);
 	if (pci_mapreg_map(pa, PCI_MAPREG_START, memtype, 0,
@@ -5434,6 +5497,134 @@ mwx_wfsys_reset(struct mwx_softc *sc)
 /*
  * To be honest this is ridiculous.
  */
+#define MT7925_HIF_REMAP_L2		0x0120
+#define MT7925_HIF_REMAP_BASE_L2	0x18500000
+
+/*
+ * Connac3 register window (Linux __mt7925_reg_addr): BAR offsets below
+ * 0x200000 are direct (the MT7927 CBInfra reset registers live at
+ * 0x1f8600), a fixed table maps the usual blocks, and anything else goes
+ * through the L1 or L2 remap window. The window a lookup changes is put
+ * back at the start of the next lookup, so a caller's mapped address stays
+ * valid only until its next register access. Linux saves the L1 value as
+ * the L2 backup and never restores L1 after an L2 access; here each window
+ * gets its own register back.
+ */
+static uint32_t
+mwx_c3_reg_addr(struct mwx_softc *sc, uint32_t reg)
+{
+	static const struct {
+		uint32_t phys;
+		uint32_t mapped;
+		uint32_t size;
+	} fixed_map[] = {
+	{ 0x830c0000, 0x000000, 0x0001000 }, /* WF_MCU_BUS_CR_REMAP */
+	{ 0x54000000, 0x002000, 0x0001000 }, /* WFDMA PCIE0 MCU DMA0 */
+	{ 0x55000000, 0x003000, 0x0001000 }, /* WFDMA PCIE0 MCU DMA1 */
+	{ 0x56000000, 0x004000, 0x0001000 }, /* WFDMA reserved */
+	{ 0x57000000, 0x005000, 0x0001000 }, /* WFDMA MCU wrap CR */
+	{ 0x58000000, 0x006000, 0x0001000 }, /* WFDMA PCIE1 MCU DMA0 (MEM_DMA) */
+	{ 0x59000000, 0x007000, 0x0001000 }, /* WFDMA PCIE1 MCU DMA1 */
+	{ 0x820c0000, 0x008000, 0x0004000 }, /* WF_UMAC_TOP (PLE) */
+	{ 0x820c8000, 0x00c000, 0x0002000 }, /* WF_UMAC_TOP (PSE) */
+	{ 0x820cc000, 0x00e000, 0x0002000 }, /* WF_UMAC_TOP (PP) */
+	{ 0x74030000, 0x010000, 0x0001000 }, /* PCIe MAC */
+	{ 0x820e0000, 0x020000, 0x0000400 }, /* WF_LMAC_TOP BN0 (WF_CFG) */
+	{ 0x820e1000, 0x020400, 0x0000200 }, /* WF_LMAC_TOP BN0 (WF_TRB) */
+	{ 0x820e2000, 0x020800, 0x0000400 }, /* WF_LMAC_TOP BN0 (WF_AGG) */
+	{ 0x820e3000, 0x020c00, 0x0000400 }, /* WF_LMAC_TOP BN0 (WF_ARB) */
+	{ 0x820e4000, 0x021000, 0x0000400 }, /* WF_LMAC_TOP BN0 (WF_TMAC) */
+	{ 0x820e5000, 0x021400, 0x0000800 }, /* WF_LMAC_TOP BN0 (WF_RMAC) */
+	{ 0x820ce000, 0x021c00, 0x0000200 }, /* WF_LMAC_TOP (WF_SEC) */
+	{ 0x820e7000, 0x021e00, 0x0000200 }, /* WF_LMAC_TOP BN0 (WF_DMA) */
+	{ 0x820cf000, 0x022000, 0x0001000 }, /* WF_LMAC_TOP (WF_PF) */
+	{ 0x820e9000, 0x023400, 0x0000200 }, /* WF_LMAC_TOP BN0 (WF_WTBLOFF) */
+	{ 0x820ea000, 0x024000, 0x0000200 }, /* WF_LMAC_TOP BN0 (WF_ETBF) */
+	{ 0x820eb000, 0x024200, 0x0000400 }, /* WF_LMAC_TOP BN0 (WF_LPON) */
+	{ 0x820ec000, 0x024600, 0x0000200 }, /* WF_LMAC_TOP BN0 (WF_INT) */
+	{ 0x820ed000, 0x024800, 0x0000800 }, /* WF_LMAC_TOP BN0 (WF_MIB) */
+	{ 0x820ca000, 0x026000, 0x0002000 }, /* WF_LMAC_TOP BN0 (WF_MUCOP) */
+	{ 0x820d0000, 0x030000, 0x0010000 }, /* WF_LMAC_TOP (WF_WTBLON) */
+	{ 0x40000000, 0x070000, 0x0010000 }, /* WF_UMAC_SYSRAM */
+	{ 0x00400000, 0x080000, 0x0010000 }, /* WF_MCU_SYSRAM */
+	{ 0x00410000, 0x090000, 0x0010000 }, /* WF_MCU_SYSRAM (conf register) */
+	{ 0x820f0000, 0x0a0000, 0x0000400 }, /* WF_LMAC_TOP BN1 (WF_CFG) */
+	{ 0x820f1000, 0x0a0600, 0x0000200 }, /* WF_LMAC_TOP BN1 (WF_TRB) */
+	{ 0x820f2000, 0x0a0800, 0x0000400 }, /* WF_LMAC_TOP BN1 (WF_AGG) */
+	{ 0x820f3000, 0x0a0c00, 0x0000400 }, /* WF_LMAC_TOP BN1 (WF_ARB) */
+	{ 0x820f4000, 0x0a1000, 0x0000400 }, /* WF_LMAC_TOP BN1 (WF_TMAC) */
+	{ 0x820f5000, 0x0a1400, 0x0000800 }, /* WF_LMAC_TOP BN1 (WF_RMAC) */
+	{ 0x820f7000, 0x0a1e00, 0x0000200 }, /* WF_LMAC_TOP BN1 (WF_DMA) */
+	{ 0x820f9000, 0x0a3400, 0x0000200 }, /* WF_LMAC_TOP BN1 (WF_WTBLOFF) */
+	{ 0x820fa000, 0x0a4000, 0x0000200 }, /* WF_LMAC_TOP BN1 (WF_ETBF) */
+	{ 0x820fb000, 0x0a4200, 0x0000400 }, /* WF_LMAC_TOP BN1 (WF_LPON) */
+	{ 0x820fc000, 0x0a4600, 0x0000200 }, /* WF_LMAC_TOP BN1 (WF_INT) */
+	{ 0x820fd000, 0x0a4800, 0x0000800 }, /* WF_LMAC_TOP BN1 (WF_MIB) */
+	{ 0x820c4000, 0x0a8000, 0x0004000 }, /* WF_LMAC_TOP BN1 (WF_MUCOP) */
+	{ 0x820b0000, 0x0ae000, 0x0001000 }, /* [APB2] WFSYS_ON */
+	{ 0x80020000, 0x0b0000, 0x0010000 }, /* WF_TOP_MISC_OFF */
+	{ 0x81020000, 0x0c0000, 0x0010000 }, /* WF_TOP_MISC_ON */
+	{ 0x7c020000, 0x0d0000, 0x0010000 }, /* CONN_INFRA, wfdma */
+	{ 0x7c060000, 0x0e0000, 0x0010000 }, /* CONN_INFRA, conn_host_csr_top */
+	{ 0x7c000000, 0x0f0000, 0x0010000 }, /* CONN_INFRA */
+	{ 0x70020000, 0x1f0000, 0x0010000 }, /* CBTOP (fixed, not switchable) */
+	{ 0x7c500000, 0x060000, 0x0200000 }, /* remap */
+	};
+	uint32_t base, i;
+
+	if (reg < 0x200000)
+		return reg;
+
+	if (sc->sc_c3_remap_l2_saved) {
+		bus_space_write_4(sc->sc_st, sc->sc_memh, MT7925_HIF_REMAP_L2,
+		    sc->sc_c3_remap_l2);
+		sc->sc_c3_remap_l2_saved = false;
+	}
+	if (sc->sc_c3_remap_l1_saved) {
+		bus_space_write_4(sc->sc_st, sc->sc_memh, MT7925_HIF_REMAP_L1,
+		    sc->sc_c3_remap_l1);
+		sc->sc_c3_remap_l1_saved = false;
+	}
+
+	for (i = 0; i < nitems(fixed_map); i++) {
+		uint32_t ofs;
+
+		if (reg < fixed_map[i].phys)
+			continue;
+		ofs = reg - fixed_map[i].phys;
+		if (ofs >= fixed_map[i].size)
+			continue;
+		return fixed_map[i].mapped + ofs;
+	}
+
+	base = (reg >> 16) & 0xffff;
+	sc->sc_c3_remap_l1 = bus_space_read_4(sc->sc_st, sc->sc_memh,
+	    MT7925_HIF_REMAP_L1);
+	sc->sc_c3_remap_l1_saved = true;
+	if ((reg >= 0x18000000 && reg < 0x18c00000) ||
+	    (reg >= 0x70000000 && reg < 0x78000000) ||
+	    (reg >= 0x7c000000 && reg < 0x7c400000)) {
+		bus_space_write_4(sc->sc_st, sc->sc_memh, MT7925_HIF_REMAP_L1,
+		    (sc->sc_c3_remap_l1 & ~MT7925_HIF_REMAP_L1_MASK) |
+		    (base << MT7925_HIF_REMAP_L1_SHIFT));
+		/* read back to push the write */
+		(void)bus_space_read_4(sc->sc_st, sc->sc_memh,
+		    MT7925_HIF_REMAP_L1);
+		return MT7925_HIF_REMAP_BASE_L1 + (reg & 0xffff);
+	}
+
+	base = (MT7925_HIF_REMAP_BASE_L2 >> 16) & 0xffff;
+	sc->sc_c3_remap_l2 = bus_space_read_4(sc->sc_st, sc->sc_memh,
+	    MT7925_HIF_REMAP_L2);
+	sc->sc_c3_remap_l2_saved = true;
+	bus_space_write_4(sc->sc_st, sc->sc_memh, MT7925_HIF_REMAP_L1,
+	    (sc->sc_c3_remap_l1 & ~MT7925_HIF_REMAP_L1_MASK) |
+	    (base << MT7925_HIF_REMAP_L1_SHIFT));
+	bus_space_write_4(sc->sc_st, sc->sc_memh, MT7925_HIF_REMAP_L2, reg);
+	(void)bus_space_read_4(sc->sc_st, sc->sc_memh, MT7925_HIF_REMAP_L1);
+	return MT7925_HIF_REMAP_BASE_L1;
+}
+
 uint32_t
 mwx_reg_addr(struct mwx_softc *sc, uint32_t reg)
 {
@@ -5488,6 +5679,8 @@ mwx_reg_addr(struct mwx_softc *sc, uint32_t reg)
 	};
 	int i;
 
+	if (mwx_is_connac3(sc))
+		return mwx_c3_reg_addr(sc, reg);
 	if (reg < 0x100000)
 		return reg;
 
@@ -5662,8 +5855,7 @@ mwx_load_firmware(struct mwx_softc *sc)
 	uint32_t reg, n_region, override = 0, option = 0;
 	int i, rv, sem;
 
-	MWX_DEV_LOG(sc, "firmware load start hwtype=%s\n",
-	    sc->sc_hwtype == MWX_HW_MT7922 ? "MT7922" : "MT7921");
+	MWX_DEV_LOG(sc, "firmware load start hwtype=%s\n", mwx_hw_name(sc));
 	reg = mwx_read(sc, MT_CONN_ON_MISC) & MT_TOP_MISC2_FW_N9_RDY;
 	if (reg != 0 && sc->sc_fw_restart) {
 		/* Like mt76_connac_mcu_restart(): drop the running firmware. */
@@ -5699,6 +5891,14 @@ mwx_load_firmware(struct mwx_softc *sc)
 	case MWX_HW_MT7922:
 		rompatch = MT7922_ROM_PATCH;
 		fw = MT7922_FIRMWARE_WM;
+		break;
+	case MWX_HW_MT7925:
+		rompatch = MT7925_ROM_PATCH;
+		fw = MT7925_FIRMWARE_WM;
+		break;
+	case MWX_HW_MT7927:
+		rompatch = MT7927_ROM_PATCH;
+		fw = MT7927_FIRMWARE_WM;
 		break;
 	}
 	MWX_DEV_LOG(sc, "firmware selected patch=%s wm=%s\n", rompatch, fw);
@@ -9797,7 +9997,7 @@ MtkMwx::getFirmwareVersion()
 {
 	if (com == NULL)
 		return "MT792x";
-	return com->sc_hwtype == MWX_HW_MT7922 ? "MT7922" : "MT7921";
+	return mwx_hw_name(com);
 }
 
 int16_t
@@ -9827,9 +10027,18 @@ MtkMwx::getTxNSS()
 const char *
 MtkMwx::getFirmwareName()
 {
-	if (com == NULL || com->sc_hwtype == MWX_HW_MT7922)
+	if (com == NULL)
 		return MT7922_FIRMWARE_WM;
-	return MT7921_FIRMWARE_WM;
+	switch (com->sc_hwtype) {
+	case MWX_HW_MT7921:
+		return MT7921_FIRMWARE_WM;
+	case MWX_HW_MT7925:
+		return MT7925_FIRMWARE_WM;
+	case MWX_HW_MT7927:
+		return MT7927_FIRMWARE_WM;
+	default:
+		return MT7922_FIRMWARE_WM;
+	}
 }
 
 UInt32
