@@ -6,3 +6,5 @@ rust/target/
 third_party/Lilu.kext
 diagnostics/
 scripts/__pycache__/
+# MT7927 (MT6639) Bluetooth firmware: redistribution licence unknown, local only.
+firmware/bt/BT_RAM_CODE_MT6639_*
