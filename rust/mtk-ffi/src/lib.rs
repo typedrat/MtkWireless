@@ -13,6 +13,8 @@ extern crate mtk_kernel;
 
 #[cfg(feature = "wifi")]
 mod awdl;
+#[cfg(feature = "wifi")]
+mod connac3;
 #[cfg(feature = "bt")]
 mod bt;
 #[cfg(feature = "wifi")]

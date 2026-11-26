@@ -105,25 +105,33 @@ pub struct TxFreed {
 #[derive(Debug, Clone)]
 pub struct TxFree<'a> {
     words: &'a [u8],
-    offset: usize,
-    remaining: usize,
-    wcid: u16,
-    status: u8,
-    count: u8,
-    /// Second token of the current MSDU dword.
-    pending: Option<(u16, u32)>,
+    cursor: Cursor,
+}
+
+/// Iteration state, `repr(C)` so a C caller can keep it between calls
+/// ([`TxFree::into_parts`], [`TxFree::from_parts`]).
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Cursor {
+    pub offset: usize,
+    pub remaining: usize,
+    pub wcid: u16,
+    pub status: u8,
+    pub count: u8,
+    /// Second token of the current MSDU dword, not yet yielded.
+    pub pending: bool,
+    pub pending_msdu: u16,
+    pub pending_raw: u32,
 }
 
 impl<'a> TxFree<'a> {
     pub fn new(packet: &'a [u8]) -> Self {
         let mut it = Self {
             words: &[],
-            offset: 0,
-            remaining: 0,
-            wcid: 0xffff,
-            status: 0,
-            count: 0,
-            pending: None,
+            cursor: Cursor {
+                wcid: 0xffff,
+                ..Cursor::default()
+            },
         };
         let (Ok(header), Ok(version), Some(words)) =
             (le32_at(packet, 0), le32_at(packet, 4), packet.get(8..))
@@ -134,17 +142,30 @@ impl<'a> TxFree<'a> {
             return it;
         }
         it.words = words;
-        it.remaining = ((header & TX_FREE0_MSDU_CNT_MASK) >> TX_FREE0_MSDU_CNT_SHIFT) as usize;
+        it.cursor.remaining =
+            ((header & TX_FREE0_MSDU_CNT_MASK) >> TX_FREE0_MSDU_CNT_SHIFT) as usize;
         it
     }
 
+    /// Payload words and cursor, for callers that cannot hold the iterator.
+    pub fn into_parts(self) -> (&'a [u8], Cursor) {
+        (self.words, self.cursor)
+    }
+
+    /// Rebuilds an iterator from [`TxFree::into_parts`]. A cursor that does
+    /// not belong to `words` still never reads beyond them.
+    pub fn from_parts(words: &'a [u8], cursor: Cursor) -> Self {
+        Self { words, cursor }
+    }
+
     fn token(&mut self, msdu: u16, raw: u32) -> TxFreed {
-        self.remaining -= 1;
+        let c = &mut self.cursor;
+        c.remaining -= 1;
         TxFreed {
             msdu,
-            wcid: self.wcid,
-            status: self.status,
-            count: self.count,
+            wcid: c.wcid,
+            status: c.status,
+            count: c.count,
             raw,
         }
     }
@@ -154,24 +175,27 @@ impl Iterator for TxFree<'_> {
     type Item = TxFreed;
 
     fn next(&mut self) -> Option<TxFreed> {
-        if self.remaining == 0 {
+        if self.cursor.remaining == 0 {
             return None;
         }
-        if let Some((msdu, raw)) = self.pending.take() {
+        if self.cursor.pending {
+            self.cursor.pending = false;
+            let (msdu, raw) = (self.cursor.pending_msdu, self.cursor.pending_raw);
             return Some(self.token(msdu, raw));
         }
-        while self.remaining > 0 {
-            let raw = le32_at(self.words, self.offset).ok()?;
-            self.offset += 4;
+        while self.cursor.remaining > 0 {
+            let raw = le32_at(self.words, self.cursor.offset).ok()?;
+            let c = &mut self.cursor;
+            c.offset += 4;
             if raw & TX_FREE_PAIR != 0 {
-                self.wcid = ((raw & TX_FREE_WLAN_ID_MASK) >> TX_FREE_WLAN_ID_SHIFT) as u16;
-                self.status = 0;
-                self.count = 0;
+                c.wcid = ((raw & TX_FREE_WLAN_ID_MASK) >> TX_FREE_WLAN_ID_SHIFT) as u16;
+                c.status = 0;
+                c.count = 0;
                 continue;
             }
             if raw & TX_FREE_HEADER != 0 {
-                self.status = ((raw & TX_FREE_STAT_MASK) >> TX_FREE_STAT_SHIFT) as u8;
-                self.count = ((raw & TX_FREE_COUNT_MASK) >> TX_FREE_COUNT_SHIFT) as u8;
+                c.status = ((raw & TX_FREE_STAT_MASK) >> TX_FREE_STAT_SHIFT) as u8;
+                c.count = ((raw & TX_FREE_COUNT_MASK) >> TX_FREE_COUNT_SHIFT) as u8;
                 continue;
             }
             let ids = [raw & TX_FREE_MSDU_ID, (raw >> 15) & TX_FREE_MSDU_ID];
@@ -180,7 +204,9 @@ impl Iterator for TxFree<'_> {
                 continue;
             };
             if let Some(second) = valid.next() {
-                self.pending = Some((second as u16, raw));
+                c.pending = true;
+                c.pending_msdu = second as u16;
+                c.pending_raw = raw;
             }
             return Some(self.token(first as u16, raw));
         }

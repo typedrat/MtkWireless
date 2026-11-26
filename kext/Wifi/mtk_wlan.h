@@ -206,6 +206,103 @@ bool mtk_wlan_tx_free_next(mtk_wlan_tx_free_iter *it, mtk_wlan_tx_freed *out);
 bool mtk_wlan_dma_hw_index(uint32_t raw, uint32_t count, uint32_t *out);
 bool mtk_wlan_dma_rx_segment(uint32_t ctrl, uint32_t capacity, uint32_t *len, bool *last);
 
+/* Connac3 (MT7925 / MT7927) descriptors and MCU events
+ * (rust/mtk-ffi/src/connac3.rs, rust/mtk-wlan/src/connac3). */
+
+/* RX descriptor: 8 fixed dwords. Drop codes are mtk_wlan_rx_drop; band 1 is
+ * the 5/6 GHz band of a DBDC chip, not an error. rate/rate_mode are P-RXV
+ * words 0 and 2 (0 without group 3). */
+typedef struct mtk_wlan_c3_rx_info {
+    uint32_t rxd[8];
+    size_t hdr_gap;
+    uint32_t rate;
+    uint32_t rate_mode;
+    uint16_t wlan_idx;
+    uint8_t channel;  /* 6 GHz channel n as 181 + (n - 1) / 4 */
+    uint8_t band;
+    uint8_t amsdu;    /* RXD4 payload format: 3 first, 2 middle, 1 last */
+    uint8_t key_id;
+    bool unicast;
+    bool hw_decrypted;
+    bool ccmp_frag;   /* decrypted CCMP fragment: reinsert the IV */
+    bool has_rssi;
+    int8_t rssi;
+} mtk_wlan_c3_rx_info;
+uint32_t mtk_wlan_c3_rx_parse(const uint8_t *frame, size_t len, uint8_t num_streams,
+                              uint32_t antenna_mask, mtk_wlan_c3_rx_info *info);
+
+/* Like mtk_wlan_rx_classify; a frame forwarded by the MCU (software type
+ * 0x3801) is reported as PKT_TYPE_NORMAL_MCU. */
+bool mtk_wlan_c3_rx_classify(const uint8_t *packet, size_t len, uint32_t *kind,
+                             uint32_t *flag, uint32_t *rxd0);
+
+/* PCIe TXS packet: 4-dword header, then 12-dword records. raw[] in
+ * mtk_wlan_tx_status keeps a record's first 8 dwords; wcid is 12 bits. */
+#define MTK_WLAN_C3_TXS_HEADER 16
+#define MTK_WLAN_C3_TXS_RECORD 48
+size_t mtk_wlan_c3_txs_records(size_t len);
+bool mtk_wlan_c3_txs_parse(const uint8_t *record, size_t len, mtk_wlan_tx_status *out);
+
+/* Version-4 TXRX_NOTIFY: tokens with the station (wcid, 0xffff before any)
+ * and the retry count/status of the last HEADER word. */
+typedef struct mtk_wlan_c3_tx_free_iter {
+    const uint8_t *words;
+    size_t len;
+    size_t offset, remaining;
+    uint16_t wcid;
+    uint8_t status, count;
+    bool pending;
+    uint16_t pending_msdu;
+    uint32_t pending_raw;
+} mtk_wlan_c3_tx_free_iter;
+typedef struct mtk_wlan_c3_tx_freed {
+    uint16_t msdu; /* still range-check against the TXWI table */
+    uint16_t wcid;
+    uint8_t status; /* 0 = acknowledged */
+    uint8_t count;  /* transmissions */
+    uint32_t raw;
+} mtk_wlan_c3_tx_freed;
+void mtk_wlan_c3_tx_free_begin(const uint8_t *packet, size_t len, mtk_wlan_c3_tx_free_iter *it);
+bool mtk_wlan_c3_tx_free_next(mtk_wlan_c3_tx_free_iter *it, mtk_wlan_c3_tx_freed *out);
+
+/* TX descriptor fields; mtk_wlan_c3_txd_build writes 32 bytes, LE. The
+ * fixed rate is a rate-table index (MT_WTBL_ITCR), not a rate. Policy such
+ * as BA_DISABLE on fixed-rate frames is the caller's. */
+typedef struct mtk_wlan_c3_txd {
+    uint32_t frame_len; /* after the TXD, 802.11 header included */
+    uint16_t wlan_idx;
+    uint16_t seq;
+    uint8_t queue, own_mac, band, hdr_len, tid, frame_type, subtype;
+    uint8_t fixed_rate, pid, tx_count;
+    bool has_fixed_rate, has_seq, protect, bip, no_ack, multicast, hw_amsdu;
+    bool ba_disable, power_mgmt, tx_status, dis_mat;
+} mtk_wlan_c3_txd;
+int32_t mtk_wlan_c3_txd_build(const mtk_wlan_c3_txd *params, uint8_t out[32]);
+
+/* MCU event header (8 RXD dwords + 12 bytes). */
+typedef struct mtk_wlan_c3_event {
+    uint8_t eid, ext_eid, seq, option, s2d_index;
+    bool unsolicited;
+    size_t payload_offset, payload_len;
+} mtk_wlan_c3_event;
+int32_t mtk_wlan_c3_event_parse(const uint8_t *packet, size_t len, mtk_wlan_c3_event *out);
+/* 0 with *status, 35 (EAGAIN) for a response to another command. */
+int32_t mtk_wlan_c3_uni_status(const uint8_t *packet, size_t len, uint16_t cid,
+                               uint32_t *status);
+
+#ifdef __cplusplus
+static_assert(sizeof(mtk_wlan_c3_rx_info) == 64, "Connac3 RX info ABI");
+static_assert(offsetof(mtk_wlan_c3_rx_info, hdr_gap) == 32, "Connac3 RX hdr_gap");
+static_assert(offsetof(mtk_wlan_c3_rx_info, rate_mode) == 44, "Connac3 RX rate_mode");
+static_assert(offsetof(mtk_wlan_c3_rx_info, rssi) == 58, "Connac3 RX rssi");
+static_assert(sizeof(mtk_wlan_c3_tx_free_iter) == 48, "Connac3 TX-free iterator ABI");
+static_assert(sizeof(mtk_wlan_c3_tx_freed) == 12, "Connac3 TX-free entry ABI");
+static_assert(sizeof(mtk_wlan_c3_txd) == 32, "Connac3 TXD params ABI");
+static_assert(offsetof(mtk_wlan_c3_txd, has_fixed_rate) == 18, "Connac3 TXD flags");
+static_assert(sizeof(mtk_wlan_c3_event) == 24, "Connac3 event ABI");
+static_assert(offsetof(mtk_wlan_c3_event, payload_offset) == 8, "Connac3 event payload");
+#endif
+
 /* WPA3-Personal SAE, group 19 with hunting-and-pecking
  * (rust/mtk-ffi/src/sae.rs, rust/mtk-wlan/src/sae). Zero the context before
  * mtk_wlan_sae_init and clear it when done. Bodies are the Authentication
