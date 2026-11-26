@@ -534,6 +534,66 @@ struct mwx_awdl_native_tx_table {
     }
 };
 
+struct mwx_dma_layout {
+	uint32_t	tx_data, tx_mcu, tx_fwdl;	/* ring register bases */
+	uint32_t	rx_data, rx_wm, rx_wm2;
+	uint32_t	irq_tx_all;			/* MT_WFDMA0_HOST_INT_* bits */
+	uint32_t	irq_rx_data, irq_rx_wm, irq_rx_wm2;
+};
+
+#define MWX_TX_RING(n)	(0xd4300 + 0x10 * (n))
+#define MWX_RX_RING(n)	(0xd4500 + 0x10 * (n))
+
+static const struct mwx_dma_layout mwx_dma_connac2 = {
+	.tx_data = MT_TX_DATA_RING_BASE,
+	.tx_mcu = MT_TX_MCU_RING_BASE,
+	.tx_fwdl = MT_TX_FWDL_RING_BASE,
+	.rx_data = MT_RX_DATA_RING_BASE,
+	.rx_wm = MT_RX_FWDL_RING_BASE,
+	.rx_wm2 = MT_RX_MCU_RING_BASE,
+	.irq_tx_all = MT_INT_TX_DONE_ALL,
+	.irq_rx_data = MT_INT_RX_DONE_DATA,
+	.irq_rx_wm = MT_INT_RX_DONE_WM,
+	.irq_rx_wm2 = MT_INT_RX_DONE_WM2,
+};
+
+/* Connac3 TX done: band 0, MCU rings 15/17, FWDL 16, and rings 4-18
+ * (Linux MT_INT_TX_DONE_ALL; on MT7927 that range overlaps RX bits 12-15,
+ * which only means an extra TX cleanup pass). */
+#define MWX_C3_INT_TX_DONE_ALL	((1U << 0) | (1U << 25) | (1U << 26) | \
+				 (1U << 27) | 0x0007fff0)
+
+/* Ring 1 is never filled by the MT7925 firmware; Linux leaves it unused,
+ * but programs its prefetch, so it is safe to post buffers there and keep
+ * every queue role allocated. */
+static const struct mwx_dma_layout mwx_dma_mt7925 = {
+	.tx_data = MWX_TX_RING(0),
+	.tx_mcu = MWX_TX_RING(15),
+	.tx_fwdl = MWX_TX_RING(16),
+	.rx_data = MWX_RX_RING(2),
+	.rx_wm = MWX_RX_RING(0),
+	.rx_wm2 = MWX_RX_RING(1),
+	.irq_tx_all = MWX_C3_INT_TX_DONE_ALL,
+	.irq_rx_data = 1U << 2,
+	.irq_rx_wm = 1U << 0,
+	.irq_rx_wm2 = 1U << 1,
+};
+
+/* MT7927: data on ring 4, MCU events on 6, and ring 7 (Linux
+ * MT7927_RXQ_DATA2) must have buffers or the firmware can stall. */
+static const struct mwx_dma_layout mwx_dma_mt7927 = {
+	.tx_data = MWX_TX_RING(0),
+	.tx_mcu = MWX_TX_RING(15),
+	.tx_fwdl = MWX_TX_RING(16),
+	.rx_data = MWX_RX_RING(4),
+	.rx_wm = MWX_RX_RING(6),
+	.rx_wm2 = MWX_RX_RING(7),
+	.irq_tx_all = MWX_C3_INT_TX_DONE_ALL,
+	.irq_rx_data = 1U << 12,
+	.irq_rx_wm = 1U << 14,
+	.irq_rx_wm2 = 1U << 15,
+};
+
 enum mwx_hw_type {
 	MWX_HW_MT7921,
 	MWX_HW_MT7922,
@@ -849,6 +909,10 @@ struct mwx_softc {
 	uint32_t		sc_mcu_timeouts;
 	uint32_t		sc_scan_requests;
 	uint32_t		sc_scan_watchdog_fired;
+
+	/* Ring registers and interrupt bits; roles are fixed (rxfwdlq takes
+	 * MCU events, rxmcuq the second MCU/WA ring), positions are per chip. */
+	const struct mwx_dma_layout *sc_dma;
 
 	/* Connac3 HIF remap windows borrowed by the last register access,
 	 * restored before the next one. */
@@ -2765,17 +2829,17 @@ mwx_intr(void *arg)
 			mwx_request_fullreset(sc, "firmware SER", MWX_FULLRESET_SER);
 		}
 		if (intr_sw & MT_MCU_CMD_WAKE_RX_PCIE)
-			intr |= MT_INT_RX_DONE_DATA;
+			intr |= sc->sc_dma->irq_rx_data;
 	}
 
-	if (intr & MT_INT_TX_DONE_ALL)
+	if (intr & sc->sc_dma->irq_tx_all)
 		mwx_dma_tx_done(sc);
 
-	if (intr & MT_INT_RX_DONE_WM)
+	if (intr & sc->sc_dma->irq_rx_wm)
 		mwx_dma_rx_done(sc, &sc->sc_rxfwdlq);
-	if (intr & MT_INT_RX_DONE_WM2)
+	if (intr & sc->sc_dma->irq_rx_wm2)
 		mwx_dma_rx_done(sc, &sc->sc_rxmcuq);
-	if (intr & MT_INT_RX_DONE_DATA)
+	if (intr & sc->sc_dma->irq_rx_data)
 		mwx_dma_rx_done(sc, &sc->sc_rxq);
 
 	intr = mwx_read(sc, MT_WFDMA0_HOST_INT_STA);
@@ -2965,8 +3029,6 @@ mwx_attach(struct device *parent, struct device *self, void *aux)
 	sc->sc_pc = pa->pa_pc;
 	sc->sc_tag = pa->pa_tag;
 	sc->sc_dmat = pa->pa_dmat;
-	sc->sc_intr_mask = MT_INT_RX_DONE_ALL | MT_INT_TX_DONE_ALL |
-	    MT_INT_MCU_CMD;
 	switch (PCI_PRODUCT(pa->pa_id)) {
 	case PCI_PRODUCT_MEDIATEK_MT7922:
 	case PCI_PRODUCT_MEDIATEK_RZ616:
@@ -2986,6 +3048,19 @@ mwx_attach(struct device *parent, struct device *self, void *aux)
 		break;
 	}
 	MWX_DEV_LOG(sc, "attach hardware type=%s\n", mwx_hw_name(sc));
+	switch (sc->sc_hwtype) {
+	case MWX_HW_MT7925:
+		sc->sc_dma = &mwx_dma_mt7925;
+		break;
+	case MWX_HW_MT7927:
+		sc->sc_dma = &mwx_dma_mt7927;
+		break;
+	default:
+		sc->sc_dma = &mwx_dma_connac2;
+		break;
+	}
+	sc->sc_intr_mask = sc->sc_dma->irq_rx_data | sc->sc_dma->irq_rx_wm |
+	    sc->sc_dma->irq_rx_wm2 | sc->sc_dma->irq_tx_all | MT_INT_MCU_CMD;
 	/* Nothing below drives a Connac3 chip yet; refuse rather than run
 	 * Connac2 register and MCU sequences against it. */
 	if (mwx_is_connac3(sc)) {
@@ -4076,26 +4151,27 @@ mwx_dma_alloc(struct mwx_softc *sc)
 	MWX_DEV_LOG(sc, "dma alloc start\n");
 	/* TX queues: match MWX_TXWI_MAX (512) so all TXWIs can be queued in sc_txq. */
 	if ((rv = mwx_queue_alloc(sc, &sc->sc_txq, MWX_TXWI_MAX,
-	    MT_TX_DATA_RING_BASE)) != 0)
+	    sc->sc_dma->tx_data)) != 0)
 		return rv;
 	if ((rv = mwx_queue_alloc(sc, &sc->sc_txmcuq, 256,
-	    MT_TX_MCU_RING_BASE)) != 0)
+	    sc->sc_dma->tx_mcu)) != 0)
 		return rv;
 	if ((rv = mwx_queue_alloc(sc, &sc->sc_txfwdlq, 16 /* XXX */,
-	    MT_TX_FWDL_RING_BASE)) != 0)
+	    sc->sc_dma->tx_fwdl)) != 0)
 		return rv;
 
 	/* RX queues */
 	if ((rv = mwx_queue_alloc(sc, &sc->sc_rxq, 256,
-	    MT_RX_DATA_RING_BASE)) != 0 ||
+	    sc->sc_dma->rx_data)) != 0 ||
 	    (rv = mwx_queue_fill(sc, &sc->sc_rxq)) != 0)
 		return rv;
 	if ((rv = mwx_queue_alloc(sc, &sc->sc_rxmcuq, 256,
-	    MT_RX_MCU_RING_BASE)) != 0 ||
+	    sc->sc_dma->rx_wm2)) != 0 ||
 	    (rv = mwx_queue_fill(sc, &sc->sc_rxmcuq)) != 0)
 		return rv;
-	if ((rv = mwx_queue_alloc(sc, &sc->sc_rxfwdlq, 16 /* XXX */,
-	    MT_RX_FWDL_RING_BASE)) != 0 ||
+	if ((rv = mwx_queue_alloc(sc, &sc->sc_rxfwdlq,
+	    mwx_is_connac3(sc) ? 256 : 16 /* XXX */,
+	    sc->sc_dma->rx_wm)) != 0 ||
 	    (rv = mwx_queue_fill(sc, &sc->sc_rxfwdlq)) != 0)
 		return rv;
 
@@ -5372,6 +5448,11 @@ mwx_dma_disable(struct mwx_softc *sc, int force)
 	if (!force && rv != 0)
 		return rv;
 
+	if (sc->sc_hwtype == MWX_HW_MT7927) {
+		mwx_write(sc, MT_WFDMA0_RST_DTX_PTR, ~0);
+		mwx_write(sc, MT_WFDMA0_RST_DRX_PTR, ~0);
+	}
+
 	/* disable DMASHDL and set bypass */
 	mwx_clear(sc, MT_WFDMA0_GLO_CFG_EXT0, MT_WFDMA0_CSR_TX_DMASHDL_ENABLE);
 	mwx_set(sc, MT_DMASHDL_SW_CONTROL, MT_DMASHDL_DMASHDL_BYPASS);
@@ -5388,9 +5469,77 @@ mwx_dma_disable(struct mwx_softc *sc, int force)
 	return 0;
 }
 
+#define MWX_C3_RX_RING_EXT_CTRL(n)	(0xd4680 + 4 * (n))
+#define MWX_C3_TX_RING_EXT_CTRL(n)	(0xd4600 + 4 * (n))
+#define MWX_C3_WFDMA0_GLO_CFG_EXT1	0xd42b4
+#define MWX_C3_UWFDMA0_GLO_CFG_EXT1	0x7c0242b4
+#define MWX_C3_WFDMA_PREFETCH_CTRL	0xd7030
+#define MWX_C3_WFDMA_PREFETCH_CFG(n)	(0xd70f0 + 4 * (n))
+#define MWX_C3_GLO_CFG_FW_DWLD_BYPASS_DMASHDL	(1U << 9)
+#define MWX_C3_GLO_CFG_CSR_LBK_RX_Q_SEL_EN	(1U << 20)
+#define MWX_C3_GLO_CFG_ADDR_EXT_EN		(1U << 26)
+
+/* mt7925_dma_prefetch_setup / mt7927_dma_prefetch_setup. */
+static void
+mwx_c3_dma_prefetch(struct mwx_softc *sc)
+{
+#define PREFETCH(base, depth)   ((base) << 16 | (depth))
+	if (sc->sc_hwtype == MWX_HW_MT7927) {
+		/* Rewriting the control register latches the new CFG values. */
+		mwx_write(sc, MWX_C3_WFDMA_PREFETCH_CTRL,
+		    mwx_read(sc, MWX_C3_WFDMA_PREFETCH_CTRL));
+		mwx_write(sc, MWX_C3_WFDMA_PREFETCH_CFG(0), 0x660077);
+		mwx_write(sc, MWX_C3_WFDMA_PREFETCH_CFG(1), 0x1100);
+		mwx_write(sc, MWX_C3_WFDMA_PREFETCH_CFG(2), 0x30004f);
+		mwx_write(sc, MWX_C3_WFDMA_PREFETCH_CFG(3), 0x542200);
+		mwx_write(sc, MWX_C3_RX_RING_EXT_CTRL(4), PREFETCH(0x0000, 0x8));
+		mwx_write(sc, MWX_C3_RX_RING_EXT_CTRL(6), PREFETCH(0x0080, 0x8));
+		mwx_write(sc, MWX_C3_RX_RING_EXT_CTRL(7), PREFETCH(0x0100, 0x4));
+		mwx_write(sc, MWX_C3_TX_RING_EXT_CTRL(16), PREFETCH(0x0140, 0x4));
+		mwx_write(sc, MWX_C3_TX_RING_EXT_CTRL(15), PREFETCH(0x0180, 0x10));
+		mwx_write(sc, MWX_C3_TX_RING_EXT_CTRL(0), PREFETCH(0x0280, 0x4));
+		return;
+	}
+	mwx_write(sc, MWX_C3_RX_RING_EXT_CTRL(0), PREFETCH(0x0000, 0x4));
+	mwx_write(sc, MWX_C3_RX_RING_EXT_CTRL(1), PREFETCH(0x0040, 0x4));
+	mwx_write(sc, MWX_C3_RX_RING_EXT_CTRL(2), PREFETCH(0x0080, 0x4));
+	mwx_write(sc, MWX_C3_RX_RING_EXT_CTRL(3), PREFETCH(0x00c0, 0x4));
+	mwx_write(sc, MWX_C3_TX_RING_EXT_CTRL(0), PREFETCH(0x0100, 0x10));
+	mwx_write(sc, MWX_C3_TX_RING_EXT_CTRL(1), PREFETCH(0x0200, 0x10));
+	mwx_write(sc, MWX_C3_TX_RING_EXT_CTRL(2), PREFETCH(0x0300, 0x10));
+	mwx_write(sc, MWX_C3_TX_RING_EXT_CTRL(3), PREFETCH(0x0400, 0x10));
+	mwx_write(sc, MWX_C3_TX_RING_EXT_CTRL(15), PREFETCH(0x0500, 0x4));
+	mwx_write(sc, MWX_C3_TX_RING_EXT_CTRL(16), PREFETCH(0x0540, 0x4));
+#undef PREFETCH
+}
+
+/* mt7925_wfdma_setup / mt7927_wfdma_setup, after DMA is enabled. */
+static void
+mwx_c3_wfdma_setup(struct mwx_softc *sc)
+{
+	if (sc->sc_hwtype == MWX_HW_MT7927) {
+		mwx_set(sc, MT_WFDMA0_GLO_CFG, MWX_C3_GLO_CFG_ADDR_EXT_EN |
+		    MWX_C3_GLO_CFG_FW_DWLD_BYPASS_DMASHDL);
+		mwx_clear(sc, MT_WFDMA0_GLO_CFG, MWX_C3_GLO_CFG_CSR_LBK_RX_Q_SEL_EN);
+		/* Linux writes the WFDMA0 copy on MT7927, the UWFDMA0 one on
+		 * MT7925. */
+		mwx_set(sc, MWX_C3_WFDMA0_GLO_CFG_EXT1, 1U << 28);
+	} else {
+		mwx_set(sc, MWX_C3_UWFDMA0_GLO_CFG_EXT1, 1U << 28);
+	}
+	mwx_set(sc, MT_WFDMA0_INT_RX_PRI, 0x0f00);
+	mwx_set(sc, MT_WFDMA0_INT_TX_PRI, 0x7f00);
+}
+
 void
 mwx_dma_enable(struct mwx_softc *sc)
 {
+	if (mwx_is_connac3(sc)) {
+		mwx_c3_dma_prefetch(sc);
+		mwx_write(sc, MT_WFDMA0_RST_DTX_PTR, ~0);
+		mwx_write(sc, MT_WFDMA0_RST_DRX_PTR, ~0);
+		goto prefetched;
+	}
 #define PREFETCH(base, depth)   ((base) << 16 | (depth))
 	/* configure perfetch settings */
 	mwx_write(sc, MT_WFDMA0_RX_RING0_EXT_CTRL, PREFETCH(0x0, 0x4));
@@ -5411,7 +5560,9 @@ mwx_dma_enable(struct mwx_softc *sc)
 
 	/* reset dma idx */
 	mwx_write(sc, MT_WFDMA0_RST_DTX_PTR, ~0);
+#undef PREFETCH
 
+prefetched:
 	/* configure delay interrupt */
 	mwx_write(sc, MT_WFDMA0_PRI_DLY_INT_CFG0, 0);
 
@@ -5429,6 +5580,8 @@ mwx_dma_enable(struct mwx_softc *sc)
 	mwx_barrier(sc);
 	mwx_set(sc, MT_WFDMA0_GLO_CFG,
 	    MT_WFDMA0_GLO_CFG_TX_DMA_EN | MT_WFDMA0_GLO_CFG_RX_DMA_EN);
+	if (mwx_is_connac3(sc))
+		mwx_c3_wfdma_setup(sc);
 
 	mwx_set(sc, MT_WFDMA_DUMMY_CR, MT_WFDMA_NEED_REINIT);
 
