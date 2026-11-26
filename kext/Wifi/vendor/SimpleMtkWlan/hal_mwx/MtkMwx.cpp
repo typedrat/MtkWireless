@@ -1192,6 +1192,7 @@ int		mwx_mcu_drv_pmctrl(struct mwx_softc *);
 int		mwx_wfsys_reset(struct mwx_softc *sc);
 uint32_t	mwx_reg_addr(struct mwx_softc *, uint32_t);
 static void	mwx_c3_mac_add_txs(struct mwx_softc *, const uint8_t *);
+static void	mwx_c3_init_basic_rates(struct mwx_softc *);
 int		mwx_init_hardware(struct mwx_softc *);
 int		mt7921_mcu_init(struct mwx_softc *);
 int		mwx_load_firmware(struct mwx_softc *);
@@ -5759,6 +5760,8 @@ mwx_wfsys_reset(struct mwx_softc *sc)
 /*
  * To be honest this is ridiculous.
  */
+#define MWX_C3_WTBL_UPDATE		0x820d4380
+#define MWX_C3_WTBL_UPDATE_ADM_COUNT_CLEAR	(1U << 14)
 #define MT7925_HIF_REMAP_L2		0x0120
 #define MT7925_HIF_REMAP_BASE_L2	0x18500000
 
@@ -6320,6 +6323,13 @@ fail:
 int
 mwx_mac_wtbl_update(struct mwx_softc *sc, int idx)
 {
+	/* Connac3 moved the register and widened the index to 12 bits. */
+	if (mwx_is_connac3(sc)) {
+		mwx_rmw(sc, MWX_C3_WTBL_UPDATE,
+		    (idx & 0xfff) | MWX_C3_WTBL_UPDATE_ADM_COUNT_CLEAR, 0xfff);
+		return mwx_poll(sc, MWX_C3_WTBL_UPDATE, 0, MT_WTBL_UPDATE_BUSY,
+		    5000);
+	}
 	mwx_rmw(sc, MT_WTBL_UPDATE,
 	    (idx & MT_WTBL_UPDATE_WLAN_IDX_MASK) | MT_WTBL_UPDATE_ADM_COUNT_CLEAR,
 	    MT_WTBL_UPDATE_WLAN_IDX_MASK);
@@ -6376,6 +6386,8 @@ mwx_mac_init(struct mwx_softc *sc)
 
 	mwx_mac_init_band(sc, 0);
 	mwx_mac_init_band(sc, 1);
+	if (mwx_is_connac3(sc))
+		mwx_c3_init_basic_rates(sc);
 
 	sc->sc_rxfilter = mwx_read(sc, MT_WF_RFCR(0));
 }
