@@ -920,6 +920,8 @@ struct mwx_softc {
 	uint32_t		sc_c3_remap_l2;
 	bool			sc_c3_remap_l1_saved;
 	bool			sc_c3_remap_l2_saved;
+	uint32_t		sc_c3_unhandled_events;
+	uint8_t			sc_c3_last_unhandled_eid;
 };
 
 static inline bool
@@ -5205,6 +5207,33 @@ static bool mwx_awdl_roc_command_result(mwx_softc *sc,const uint8_t *p,size_t n,
     return true;
 }
 
+/* Outside any uint8_t event id: routes Connac3 responses to the default
+ * (sequence-matched) case of the legacy switch. */
+#define MWX_C3_MCU_RESPONSE	0x100
+
+/*
+ * Unsolicited Connac3 events after the RXD and event header. The ROC grant
+ * is consumed before this point. Takes ownership of m.
+ */
+static void
+mwx_c3_mcu_unsolicited(struct mwx_softc *sc, struct mbuf *m, uint8_t eid)
+{
+	switch (eid) {
+	case MCU_UNI_EVENT_COREDUMP:
+		if (!sc->sc_resetting)
+			printf("%s: coredump event\n", DEVNAME(sc));
+		mwx_reset(sc);
+		break;
+	default:
+		/* TODO(connac3): scan done, beacon loss, HIF control, TX done,
+		 * MBMC and RSSI monitor (rust/mtk-wlan/src/connac3/mcu/events.rs). */
+		sc->sc_c3_unhandled_events++;
+		sc->sc_c3_last_unhandled_eid = eid;
+		break;
+	}
+	m_freem(m);
+}
+
 void
 mwx_mcu_rx_event(struct mwx_softc *sc, struct mbuf *m)
 {
@@ -5213,7 +5242,7 @@ mwx_mcu_rx_event(struct mwx_softc *sc, struct mbuf *m)
 	uint8_t rxd_eid, rxd_ext_eid, rxd_seq, rxd_option;
 	int len, rxd_size;
 
-	rxd_size = MT7921_MCU_RXD_SIZE;
+	rxd_size = mwx_is_connac3(sc) ? MT7925_MCU_RXD_SIZE : MT7921_MCU_RXD_SIZE;
 	if ((m = m_pullup(m, sizeof(*rxd) + rxd_size)) == NULL)
 		return;
 	m_adj(m, rxd_size);
@@ -5253,7 +5282,14 @@ mwx_mcu_rx_event(struct mwx_softc *sc, struct mbuf *m)
         }
     }
 
-	switch (rxd_eid) {
+	/* Connac3 events use unified ids that collide with the legacy ones
+	 * below; everything solicited is a command response. */
+	if (mwx_is_connac3(sc) && (rxd_option & MCU_UNI_CMD_UNSOLICITED_EVENT)) {
+		mwx_c3_mcu_unsolicited(sc, m, rxd_eid);
+		return;
+	}
+
+	switch (mwx_is_connac3(sc) ? MWX_C3_MCU_RESPONSE : rxd_eid) {
 	case MCU_EVENT_SCHED_SCAN_DONE:
 	case MCU_EVENT_SCAN_DONE:
 		mt7921_mcu_scan_event(sc, m);
@@ -5634,17 +5670,75 @@ mwx_mcu_drv_pmctrl(struct mwx_softc *sc)
 	return 0;
 }
 
+#define MWX_C3_WFSYS_SW_RST_B		0x7c000140
+#define MT7927_CBINFRA_RGU_WF_RST	0x1f8600
+#define MT7927_CBINFRA_RGU_WF_RST_WF_SUBSYS	(1U << 4)
+#define MT7927_CBINFRA_MCU_OWN_SET	0x1f5034
+#define MT7927_ROMCODE_INDEX		0xc1604
+#define MT7927_MCU_IDLE_VALUE		0x1d1e
+#define MT7927_PCIE2AP_REMAP_WF_0_54	0x21008
+#define MT7927_PCIE2AP_REMAP_WF_0_54_MASK	0xffff
+#define MT7927_PCIE2AP_REMAP_WF_0_54_VAL	0x1807
+#define MT7927_SEMA_OWN_STA		0x40000
+#define MT7927_SEMA_OWN_STA_REP		0x40400
+
+/* Reads a CONNINFRA semaphore status through the PCIe-to-AP window, as
+ * Linux does around the reset; the value itself is not used. */
+static void
+mwx_mt7927_sema_status_read(struct mwx_softc *sc, uint32_t reg)
+{
+	uint32_t remap = mwx_read(sc, MT7927_PCIE2AP_REMAP_WF_0_54);
+
+	mwx_write(sc, MT7927_PCIE2AP_REMAP_WF_0_54,
+	    (remap & ~MT7927_PCIE2AP_REMAP_WF_0_54_MASK) |
+	    MT7927_PCIE2AP_REMAP_WF_0_54_VAL);
+	delay(20);
+	(void)mwx_read(sc, reg);
+	mwx_write(sc, MT7927_PCIE2AP_REMAP_WF_0_54, remap);
+	delay(20);
+}
+
+/*
+ * MT7927 has no WFSYS_SW_RST_B: the Wi-Fi subsystem is reset through the
+ * combo chip's CBInfra reset generator, then the MCU is handed back and
+ * the ROM code must reach its idle index (Linux mt7927_wfsys_reset).
+ */
+static int
+mwx_mt7927_wfsys_reset(struct mwx_softc *sc)
+{
+	mwx_mt7927_sema_status_read(sc, MT7927_SEMA_OWN_STA);
+	mwx_set(sc, MT7927_CBINFRA_RGU_WF_RST, MT7927_CBINFRA_RGU_WF_RST_WF_SUBSYS);
+	delay(2000);
+	mwx_clear(sc, MT7927_CBINFRA_RGU_WF_RST,
+	    MT7927_CBINFRA_RGU_WF_RST_WF_SUBSYS);
+	delay(10000);
+	mwx_write(sc, MT7927_CBINFRA_MCU_OWN_SET, 1U << 0);
+	if (mwx_poll(sc, MT7927_ROMCODE_INDEX, MT7927_MCU_IDLE_VALUE, 0xffff,
+	    200) != 0) {
+		MWX_DEV_LOG(sc, "MT7927 WFSYS reset timeout romcode=0x%04x\n",
+		    mwx_read(sc, MT7927_ROMCODE_INDEX) & 0xffff);
+		return ETIMEDOUT;
+	}
+	mwx_mt7927_sema_status_read(sc, MT7927_SEMA_OWN_STA_REP);
+	return 0;
+}
+
 int
 mwx_wfsys_reset(struct mwx_softc *sc)
 {
+	uint32_t reg = mwx_is_connac3(sc) ? MWX_C3_WFSYS_SW_RST_B :
+	    MT_WFSYS_SW_RST_B;
+
 	DPRINTF("%s: WFSYS reset\n", DEVNAME(sc));
 
-	mwx_clear(sc, MT_WFSYS_SW_RST_B, WFSYS_SW_RST_B);
-	delay(50 * 1000);
-	mwx_set(sc, MT_WFSYS_SW_RST_B, WFSYS_SW_RST_B);
+	if (sc->sc_hwtype == MWX_HW_MT7927)
+		return mwx_mt7927_wfsys_reset(sc);
 
-	return mwx_poll(sc, MT_WFSYS_SW_RST_B, WFSYS_SW_INIT_DONE,
-	    WFSYS_SW_INIT_DONE, 500);
+	mwx_clear(sc, reg, WFSYS_SW_RST_B);
+	delay(50 * 1000);
+	mwx_set(sc, reg, WFSYS_SW_RST_B);
+
+	return mwx_poll(sc, reg, WFSYS_SW_INIT_DONE, WFSYS_SW_INIT_DONE, 500);
 }
 
 /*
