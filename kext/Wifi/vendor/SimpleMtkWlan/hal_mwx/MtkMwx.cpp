@@ -6677,6 +6677,11 @@ mwx_mcu_set_deep_sleep(struct mwx_softc *sc, int ena)
 	};
 
 	DPRINTF("%s: %s deep sleep\n", DEVNAME(sc), ena ? "enable" : "disable");
+	/* MT7927's Wi-Fi and Bluetooth share the CONNINFRA power domain;
+	 * firmware deep sleep there crashes the Bluetooth firmware, so Linux
+	 * never enables it on this chip. */
+	if (ena && sc->sc_hwtype == MWX_HW_MT7927)
+		return 0;
 	snprintf((char *)req.data, sizeof(req.data), "KeepFullPwr %d", !ena);
 	return mwx_mcu_send_msg(sc, MCU_CE_CMD_CHIP_CONFIG, &req,
 	     sizeof(req), NULL);
