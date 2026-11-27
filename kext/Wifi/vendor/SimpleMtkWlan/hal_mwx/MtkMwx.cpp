@@ -3109,6 +3109,10 @@ mwx_attach(struct device *parent, struct device *self, void *aux)
 	mwx_set(sc, MT_MCU2HOST_SW_INT_ENA,
 	    MT_MCU_CMD_WAKE_RX_PCIE | MT_MCU_CMD_STOP_DMA |
 	    MT_MCU_CMD_STOP_DMA_FW_RELOAD);
+	/* Connac3 probe enables EMI sleep protection before the WFSYS reset
+	 * (mt7925_pci_probe); Connac2 never touches it. */
+	if (mwx_is_connac3(sc))
+		mwx_set(sc, MT_HW_EMI_CTL, MT_HW_EMI_CTL_SLPPROT_EN);
 	if (mwx_wfsys_reset(sc) != 0) {
 		MWX_DEV_LOG(sc, "attach WFSYS reset failed\n");
 		goto fail;
@@ -5009,7 +5013,10 @@ mwx_mcu_send_mbuf(struct mwx_softc *sc, uint32_t cmd, struct mbuf *m, int *seqp)
 	    MT_TX_TYPE_CMD | MT_TXD0_Q_IDX(MT_TX_MCU_PORT_RX_Q0);
 	txd[0] = htole32(val);
 
-	val = MT_TXD1_LONG_FORMAT | MT_HDR_FORMAT_CMD;
+	/* Connac3 keeps the header format in TXD1 bits 15:14; there bit 31
+	 * is FIXED_RATE and bit 16 HDR_INFO. */
+	val = mwx_is_connac3(sc) ? 1U << 14 :
+	    MT_TXD1_LONG_FORMAT | MT_HDR_FORMAT_CMD;
 	txd[1] = htole32(val);
 
 	if (cmd & MCU_CMD_FIELD_UNI) {
@@ -6033,13 +6040,22 @@ mt7921_mcu_init(struct mwx_softc *sc)
 	int rv;
 
 	MWX_DEV_LOG(sc, "MCU init start\n");
-	/* this read is needed to make interrupts work */
-	(void) mwx_read(sc, MT_TOP_LPCR_HOST_BAND0);
-	mwx_write(sc, MT_TOP_LPCR_HOST_BAND0, MT_TOP_LPCR_HOST_DRV_OWN);
-	if (mwx_poll(sc, MT_TOP_LPCR_HOST_BAND0, 0, MT_TOP_LPCR_HOST_FW_OWN,
-	    5000) != 0) {
-	    MWX_DEV_LOG(sc, "MCU init timeout for driver own\n");
-	    return EIO;
+	if (mwx_is_connac3(sc)) {
+		/* mt7925e_mcu_init: the ownership handshake is on
+		 * MT_CONN_ON_LPCTL; Connac3 has no TOP_LPCR_HOST_BAND0. */
+		if (mwx_mcu_fw_pmctrl(sc) != 0 || mwx_mcu_drv_pmctrl(sc) != 0) {
+			MWX_DEV_LOG(sc, "MCU init timeout for driver own\n");
+			return EIO;
+		}
+	} else {
+		/* this read is needed to make interrupts work */
+		(void) mwx_read(sc, MT_TOP_LPCR_HOST_BAND0);
+		mwx_write(sc, MT_TOP_LPCR_HOST_BAND0, MT_TOP_LPCR_HOST_DRV_OWN);
+		if (mwx_poll(sc, MT_TOP_LPCR_HOST_BAND0, 0,
+		    MT_TOP_LPCR_HOST_FW_OWN, 5000) != 0) {
+			MWX_DEV_LOG(sc, "MCU init timeout for driver own\n");
+			return EIO;
+		}
 	}
 	MWX_DEV_LOG(sc, "MCU init driver own ok\n");
 
@@ -6370,11 +6386,13 @@ mwx_mac_init(struct mwx_softc *sc)
 {
 	int i;
 
-	mwx_rmw(sc, MT_MDP_DCR1, 1536 << MT_MDP_DCR1_MAX_RX_LEN_SHIFT,
-	    MT_MDP_DCR1_MAX_RX_LEN_MASK);
+	/* Connac3 moved the MDP block to 0x820cc800. */
+	mwx_rmw(sc, mwx_is_connac3(sc) ? MT7925_MDP_DCR1 : MT_MDP_DCR1,
+	    1536 << MT_MDP_DCR1_MAX_RX_LEN_SHIFT, MT_MDP_DCR1_MAX_RX_LEN_MASK);
 
 	/* enable hardware de-agg */
-	mwx_set(sc, MT_MDP_DCR0, MT_MDP_DCR0_DAMSDU_EN);
+	mwx_set(sc, mwx_is_connac3(sc) ? MT7925_MDP_DCR0 : MT_MDP_DCR0,
+	    MT_MDP_DCR0_DAMSDU_EN);
 #if 0
 	/* not enabled since our stack does not handle 802.3 frames */
 	/* enable hardware rx header translation */
@@ -6458,7 +6476,8 @@ mwx_mcu_init_download(struct mwx_softc *sc, uint32_t addr,
 	};
 	int cmd;
 
-	if (addr == 0x200000 || addr == 0x900000)
+	if (addr == 0x200000 || addr == 0x900000 ||
+	    (mwx_is_connac3(sc) && addr == 0xe0002800))
 		cmd = MCU_CMD_PATCH_START_REQ;
 	else
 		cmd = MCU_CMD_TARGET_ADDRESS_LEN_REQ;
