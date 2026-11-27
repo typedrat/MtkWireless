@@ -1046,6 +1046,20 @@ mwx_6ghz_enabled(void)
 	return enabled;
 }
 
+/*
+ * MtkWireless: MT7925/MT7927 (Connac3) attach only with boot-arg
+ * amtk_connac3=1; that HAL has not been run on hardware.
+ */
+static bool
+mwx_connac3_enabled(void)
+{
+	int value = 0;
+
+	if (!PE_parse_boot_argn("amtk_connac3", &value, sizeof(value)))
+		value = 0;
+	return value == 1;
+}
+
 /* MtkWireless: 6 GHz TX power cap in 0.5 dB units. 12 dBm is the LPI
  * client limit at 20 MHz (-1 dBm/MHz, FCC 15.407; ETSI allows more), so it
  * holds at every width. SP and VLP are not used. */
@@ -3151,10 +3165,9 @@ mwx_attach(struct device *parent, struct device *self, void *aux)
 	}
 	sc->sc_intr_mask = sc->sc_dma->irq_rx_data | sc->sc_dma->irq_rx_wm |
 	    sc->sc_dma->irq_rx_wm2 | sc->sc_dma->irq_tx_all | MT_INT_MCU_CMD;
-	/* Nothing below drives a Connac3 chip yet; refuse rather than run
-	 * Connac2 register and MCU sequences against it. */
-	if (mwx_is_connac3(sc)) {
-		MWX_DEV_LOG(sc, "attach: Connac3 HAL not implemented\n");
+	if (mwx_is_connac3(sc) && !mwx_connac3_enabled()) {
+		MWX_DEV_LOG(sc, "attach: %s not attached: Connac3 support is off, boot-arg amtk_connac3=1 enables it\n",
+		    mwx_hw_name(sc));
 		return false;
 	}
 
