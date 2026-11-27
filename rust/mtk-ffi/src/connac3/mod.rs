@@ -1,6 +1,8 @@
 //! C ABI of the Connac3 (MT7925 / MT7927) descriptor and MCU event code.
 //! Header: the `mtk_wlan_c3_*` section of `kext/Wifi/mtk_wlan.h`.
 
+mod mcu_ffi;
+
 use mtk_wlan::connac2::event::TxStatus;
 use mtk_wlan::connac3::{event, mcu, rxd, txd};
 
@@ -419,22 +421,44 @@ mod tests {
         let mut out = [0xffu8; 32];
         assert_eq!(unsafe { mtk_wlan_c3_txd_build(&p, out.as_mut_ptr()) }, 0);
         assert_eq!(&out[0..4], &(132u32 | 1 << 25).to_le_bytes());
-        assert_eq!(&out[4..8], &(3u32 | 1 << 12 | 2 << 14 | 13 << 16).to_le_bytes());
+        assert_eq!(
+            &out[4..8],
+            &(3u32 | 1 << 12 | 2 << 14 | 13 << 16).to_le_bytes()
+        );
         let bad = MtkWlanC3Txd { hdr_len: 25, ..p };
-        assert_eq!(unsafe { mtk_wlan_c3_txd_build(&bad, out.as_mut_ptr()) }, EINVAL);
+        assert_eq!(
+            unsafe { mtk_wlan_c3_txd_build(&bad, out.as_mut_ptr()) },
+            EINVAL
+        );
         assert_eq!(out, [0; 32]);
-        assert_eq!(unsafe { mtk_wlan_c3_txd_build(core::ptr::null(), out.as_mut_ptr()) }, EINVAL);
+        assert_eq!(
+            unsafe { mtk_wlan_c3_txd_build(core::ptr::null(), out.as_mut_ptr()) },
+            EINVAL
+        );
     }
 
     #[test]
     fn tx_free_through_the_c_iterator() {
-        let words: [u32; 6] = [3 << 16, 4 << 16, 1 << 31 | 9 << 12, 1 << 30 | 1 << 24, 4 | 5 << 15, 6];
+        let words: [u32; 6] = [
+            3 << 16,
+            4 << 16,
+            1 << 31 | 9 << 12,
+            1 << 30 | 1 << 24,
+            4 | 5 << 15,
+            6,
+        ];
         let p: std::vec::Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
         let mut it = core::mem::MaybeUninit::<MtkWlanC3TxFreeIter>::uninit();
         unsafe { mtk_wlan_c3_tx_free_begin(p.as_ptr(), p.len(), it.as_mut_ptr()) };
         let mut it = unsafe { it.assume_init() };
         let mut got = std::vec::Vec::new();
-        let mut f = MtkWlanC3TxFreed { msdu: 0, wcid: 0, status: 0, count: 0, raw: 0 };
+        let mut f = MtkWlanC3TxFreed {
+            msdu: 0,
+            wcid: 0,
+            status: 0,
+            count: 0,
+            raw: 0,
+        };
         while unsafe { mtk_wlan_c3_tx_free_next(&mut it, &mut f) } {
             got.push((f.msdu, f.wcid, f.count));
         }
