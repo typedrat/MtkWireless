@@ -331,6 +331,57 @@ pub unsafe extern "C" fn mtk_wlan_c3_eeprom_efuse(
     unsafe { build(buf, cap, written, ctrl::eeprom_efuse) }
 }
 
+/// `MT7925_EEPROM_BLOCK_SIZE`: an EFUSE_CTRL query returns one block.
+const EEPROM_BLOCK: u32 = 16;
+const EEPROM_READ_LEN: usize = 32;
+/// Offset of the block data in the query response payload.
+const EEPROM_READ_DATA: usize = 48;
+
+/// EFUSE_CTRL query body of `mt7925_mcu_read_eeprom` (tag
+/// `UNI_EFUSE_ACCESS`) for the block holding `offset`.
+fn eeprom_read(w: &mut Writer, offset: u32) -> Result<usize> {
+    let start = w.len();
+    w.put(&[0; 4])?;
+    w.le16(1)?;
+    w.le16((EEPROM_READ_LEN - 4) as u16)?;
+    w.le32(offset - offset % EEPROM_BLOCK)?;
+    w.put(&[0; EEPROM_READ_LEN - 12])?;
+    Ok(w.len() - start)
+}
+
+/// Byte `offset` from the response to [`eeprom_read`]`(offset)`.
+fn parse_eeprom_read(payload: &[u8], offset: u32) -> Result<u8> {
+    let at = EEPROM_READ_DATA + (offset % EEPROM_BLOCK) as usize;
+    payload.get(at).copied().ok_or(Error::Truncated {
+        offset: at,
+        need: 1,
+    })
+}
+
+/// # Safety
+/// Builder contract (module docs).
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn mtk_wlan_c3_eeprom_read(
+    offset: u32,
+    buf: *mut u8,
+    cap: usize,
+    written: *mut usize,
+) -> i32 {
+    unsafe { build(buf, cap, written, |w| eeprom_read(w, offset)) }
+}
+
+/// # Safety
+/// `payload` points to `len` bytes; `out` is NULL or writable.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn mtk_wlan_c3_parse_eeprom_read(
+    payload: *const u8,
+    len: usize,
+    offset: u32,
+    out: *mut u8,
+) -> i32 {
+    unsafe { parse(payload, len, out, |p| parse_eeprom_read(p, offset)) }
+}
+
 // --- bss -----------------------------------------------------------------
 
 /// # Safety
@@ -1737,6 +1788,30 @@ mod tests {
             &|b, n, w| unsafe { mtk_wlan_c3_eeprom_efuse(b, n, w) },
             ctrl::eeprom_efuse,
         );
+    }
+
+    #[test]
+    fn eeprom_read_round_trip() {
+        round_trip(
+            &|b, n, w| unsafe { mtk_wlan_c3_eeprom_read(power::EE_HW_TYPE, b, n, w) },
+            |w| eeprom_read(w, power::EE_HW_TYPE),
+        );
+        // mt7925_mcu_read_eeprom: block address rounded down, tag 1.
+        let body = c(&|b, n, w| unsafe { mtk_wlan_c3_eeprom_read(0xa71, b, n, w) });
+        let mut want = [0u8; 32];
+        want[4..8].copy_from_slice(&[1, 0, 28, 0]);
+        want[8..12].copy_from_slice(&0xa70u32.to_le_bytes());
+        assert_eq!(body, want);
+
+        let mut resp = [0u8; 80];
+        resp[48 + 1] = 0x5a;
+        let mut v = 0xff;
+        let rc = unsafe { mtk_wlan_c3_parse_eeprom_read(resp.as_ptr(), resp.len(), 0xa71, &mut v) };
+        assert_eq!((rc, v), (0, 0x5a));
+        let rc = unsafe { mtk_wlan_c3_parse_eeprom_read(resp.as_ptr(), 49, 0xa71, &mut v) };
+        assert_eq!((rc, v), (EINVAL, 0));
+        let rc = unsafe { mtk_wlan_c3_parse_eeprom_read(resp.as_ptr(), 50, 0xa71, null_mut()) };
+        assert_eq!(rc, EINVAL);
     }
 
     #[test]

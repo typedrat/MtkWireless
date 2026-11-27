@@ -444,6 +444,11 @@ int32_t mtk_wlan_c3_hif_ctrl(uint8_t hif_type, bool suspend, uint8_t *buf, size_
                              size_t *written);
 int32_t mtk_wlan_c3_fw_log(uint8_t ctrl_value, uint8_t *buf, size_t cap, size_t *written);
 int32_t mtk_wlan_c3_eeprom_efuse(uint8_t *buf, size_t cap, size_t *written);
+/* EFUSE_CTRL query (send as a query) for the 16-byte block holding offset;
+ * parse_eeprom_read takes that response's payload and the same offset. */
+int32_t mtk_wlan_c3_eeprom_read(uint32_t offset, uint8_t *buf, size_t cap, size_t *written);
+int32_t mtk_wlan_c3_parse_eeprom_read(const uint8_t *payload, size_t len, uint32_t offset,
+                                      uint8_t *out);
 
 /* Device and BSS. band_idx is per-link firmware state: BAND_IDX_AUTO on
  * MT7925, mtk_wlan_c3_initial_band_idx on MT7927, then the dbdc_band of
