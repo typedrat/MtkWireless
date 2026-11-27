@@ -370,6 +370,32 @@ scripts/test-wifi-roam.py   # WCL roaming wire formats
 - Turning on `IEEE80211_C_MFP` changes WPA2 joins too: APs with MFPC now
   negotiate PMF. `amtk_pmf=0` is the escape hatch. Unverified on hardware.
 
+## MT7925 / MT7927 (Connac3, never built or run on macOS)
+
+- Off unless boot-arg `amtk_connac3=1`: `mwx_attach` refuses the five
+  PCI IDs otherwise. Reference: Linux 7.3.5 `mt7925` + `mt792x_*`, which
+  drives MT7927 as a variant (`is_mt7927`).
+- Rust: `mtk_wlan::connac3` (RXD, TXD, TX status/free, all UNI MCU
+  builders and event parsers), ABI `mtk_wlan_c3_*` in
+  `rust/mtk-ffi/src/connac3/`. HAL branches on `mwx_is_connac3(sc)`;
+  Connac2 paths must stay byte-identical.
+- Differences that bite: 8-dword RXD and MCU event header; MCU TXD1 is
+  `1 << 14`; register window direct below 0x200000 with mt7925's table
+  and L1/L2 fallback (`mwx_c3_reg_addr`); rings MT7925 rx 0/2, MT7927
+  rx 6/4/7 (`mwx_dma_mt7925/7927`); WTBL update at WTBLON+0x380; MDP at
+  0x820cc800; fixed rate is a WTBL rate-table entry (14..25 = CCK/OFDM),
+  not a rate; MT7927 DBDC: 2.4 GHz band 0, 5/6 GHz band 1 (TXD TGID,
+  BSS/DEV band_idx); MT7927 WFSYS reset through CBInfra; no deep sleep
+  on MT7927 (shared CONNINFRA with Bluetooth).
+- The HAL's `MT_BAND_ADDR(0, ...)` is Linux band 1 (0x820f...), on
+  Connac2 too. Connac3 uses MCU commands for RX filter/timing instead;
+  Connac2 is unchanged pending a hardware check of both RFCR copies.
+- `TODO(connac3)` in the HAL: AWDL TX policy, AWDL TX-status observer,
+  AWDL peer/broadcast STA_RECs (AWDL data does not work yet), CCMP
+  fragment IV reinsertion, WEP, regulatory change from scan country.
+- `build/hostcheck/syntax.sh` (not committed) type-checks HAL sources on
+  Linux against MacKernelSDK; it does not link or run `scripts/check.sh`.
+
 ## Wi-Fi 6 GHz (docs/WIFI-6GHZ.md, unverified on hardware)
 
 - Off unless boot-arg `amtk_6ghz=1` (`mwx_6ghz_enabled`): 6 GHz BSSes need
