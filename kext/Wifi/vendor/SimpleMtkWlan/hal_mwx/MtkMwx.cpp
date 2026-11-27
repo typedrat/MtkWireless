@@ -924,6 +924,25 @@ struct mwx_softc {
 	uint32_t		sc_c3_rx_ccmp_frag;
 	uint32_t		sc_c3_txd_errors;
 	uint8_t			sc_c3_last_unhandled_eid;
+	/* Connac3 firmware state the MCU commands carry or wait on. */
+	uint8_t			sc_c3_clc_chan_conf;	/* CLC result, 0xff = none */
+	uint8_t			sc_c3_cipher;		/* pairwise cipher in BSS_INFO */
+	uint8_t			sc_c3_join_token;
+	bool			sc_c3_join_roc;		/* JOIN ROC not yet aborted */
+	volatile bool		sc_c3_join_granted;
+	volatile int		sc_c3_hif_state;	/* MWX_C3_HIF_* */
+	bool			sc_c3_bcn_filter;	/* beacon filter enabled */
+	uint64_t		sc_c3_chip_cap;
+	int32_t			sc_c3_rssi;
+	uint32_t		sc_c3_join_grants;
+	uint32_t		sc_c3_join_timeouts;
+	uint32_t		sc_c3_beacon_loss;
+};
+
+enum {
+	MWX_C3_HIF_PENDING,
+	MWX_C3_HIF_SUSPENDED,
+	MWX_C3_HIF_RESUMED,
 };
 
 static inline bool
@@ -1191,8 +1210,50 @@ int		mwx_mcu_fw_pmctrl(struct mwx_softc *);
 int		mwx_mcu_drv_pmctrl(struct mwx_softc *);
 int		mwx_wfsys_reset(struct mwx_softc *sc);
 uint32_t	mwx_reg_addr(struct mwx_softc *, uint32_t);
-static void	mwx_c3_mac_add_txs(struct mwx_softc *, const uint8_t *);
+static void	mwx_c3_mac_add_txs(struct mwx_softc *, const uint8_t *, size_t);
 static void	mwx_c3_init_basic_rates(struct mwx_softc *);
+static void	mwx_c3_join_grant(struct mwx_softc *, const mtk_wlan_c3_roc_grant *);
+static void	mwx_c3_scan_done(struct mwx_softc *, const mtk_wlan_c3_scan_done *);
+static void	mwx_c3_beacon_loss(struct mwx_softc *, const mtk_wlan_c3_beacon_loss *);
+static int	mwx_c3_get_nic_capability(struct mwx_softc *);
+static int	mwx_c3_fw_log(struct mwx_softc *, uint8_t);
+static int	mwx_c3_set_eeprom(struct mwx_softc *);
+static int	mwx_c3_set_deep_sleep(struct mwx_softc *, int);
+static int	mwx_c3_set_rts_thresh(struct mwx_softc *, uint32_t);
+static int	mwx_c3_set_rxfilter(struct mwx_softc *, uint32_t, uint8_t, uint32_t);
+static int	mwx_c3_set_sniffer(struct mwx_softc *, int);
+static int	mwx_c3_set_channel_domain(struct mwx_softc *);
+static int	mwx_c3_set_rate_txpower(struct mwx_softc *);
+static void	mwx_c3_set_clc(struct mwx_softc *);
+static void	mwx_c3_init_hardware(struct mwx_softc *);
+static int	mwx_c3_init_rx(struct mwx_softc *);
+static void	mwx_c3_reset_counters(struct mwx_softc *);
+static void	mwx_c3_set_timing(struct mwx_softc *);
+static int	mwx_c3_set_channel(struct mwx_softc *);
+static int	mwx_c3_add_dev(struct mwx_softc *, struct mwx_vif *,
+		    struct mwx_node *, int);
+static int	mwx_c3_join_roc(struct mwx_softc *);
+static void	mwx_c3_join_roc_abort(struct mwx_softc *);
+static int	mwx_c3_join_prepare(struct mwx_softc *);
+static int	mwx_c3_sta_add(struct mwx_softc *, struct ieee80211_node *);
+static int	mwx_c3_sta_remove(struct mwx_softc *);
+static int	mwx_c3_set_beacon_filter(struct mwx_softc *, int);
+static int	mwx_c3_set_associated_bss(struct mwx_softc *, int);
+static int	mwx_c3_set_associated_peer(struct mwx_softc *);
+static int	mwx_c3_set_tx(struct mwx_softc *, struct mwx_vif *);
+static int	mwx_c3_hw_scan_send(struct mwx_softc *, struct mbuf *);
+static int	mwx_c3_hw_scan_cancel(struct mwx_softc *);
+static int	mwx_c3_key_update(struct mwx_softc *, struct ieee80211_node *,
+		    struct ieee80211_key *);
+static void	mwx_c3_key_delete(struct mwx_softc *, struct ieee80211_node *,
+		    struct ieee80211_key *);
+static int	mwx_c3_sta_ba(struct mwx_softc *, struct ieee80211_node *,
+		    uint8_t, int, int);
+static int	mwx_c3_set_hif_suspend(struct mwx_softc *, int);
+static int	mwx_c3_awdl_set_channel(struct mwx_softc *, uint8_t);
+static int	mwx_c3_awdl_roc_request(struct mwx_softc *, uint8_t, uint8_t,
+		    uint8_t, uint8_t, uint32_t, uint8_t *);
+static int	mwx_c3_awdl_set_filter(struct mwx_softc *, bool);
 int		mwx_init_hardware(struct mwx_softc *);
 int		mt7921_mcu_init(struct mwx_softc *);
 int		mwx_load_firmware(struct mwx_softc *);
@@ -1547,7 +1608,15 @@ mwx_init_running(struct ifnet *ifp)
 	}
 	MWX_DEV_LOG(sc, "init set tx ok\n");
 
-	if (ic->ic_opmode == IEEE80211_M_MONITOR) {
+	if (mwx_is_connac3(sc)) {
+		/* Connac3's RX filter and sniffer go through MCU commands;
+		 * Linux never writes RFCR or DMA_DCR0 there. */
+		rv = mwx_c3_init_rx(sc);
+		if (rv) {
+			MWX_DEV_LOG(sc, "init rx setup failed error=%d\n", rv);
+			return rv;
+		}
+	} else if (ic->ic_opmode == IEEE80211_M_MONITOR) {
 		rv = mt7921_mcu_set_chan_info(sc, MCU_EXT_CMD_SET_RX_PATH);
 		if (rv)
 			return rv;
@@ -1567,8 +1636,10 @@ mwx_init_running(struct ifnet *ifp)
 		sc->sc_rxfilter |= MT_WF_RFCR_DROP_OTHER_UC;
 		mwx_clear(sc, MT_DMA_DCR0(0), MT_DMA_DCR0_RXD_G5_EN);
 	}
-	mwx_write(sc, MT_WF_RFCR(0), sc->sc_rxfilter);
-	MWX_DEV_LOG(sc, "init rxfilter set 0x%08x\n", sc->sc_rxfilter);
+	if (!mwx_is_connac3(sc)) {
+		mwx_write(sc, MT_WF_RFCR(0), sc->sc_rxfilter);
+		MWX_DEV_LOG(sc, "init rxfilter set 0x%08x\n", sc->sc_rxfilter);
+	}
 
 	ifp->if_flags |= IFF_RUNNING;
     if (sc->sc_awdl_lock) {
@@ -1682,6 +1753,8 @@ mwx_stop(struct ifnet *ifp)
 			sc->sc_flags &= ~(MWX_FLAG_SCANNING | MWX_FLAG_BGSCAN);
 		}
 		if (fw_dma_up) {
+			if (mwx_is_connac3(sc))
+				mwx_c3_join_roc_abort(sc);
 			mt7921_mac_sta_remove(sc);
 
 			mn = &sc->sc_vif.vif_mn;
@@ -2075,6 +2148,8 @@ mwx_newstate_task(void *ptr)
 		/* WCL already submitted Deauth. This task is outside the interrupt
 		 * gate, so TX-free/RX can progress during the same 10 ms grace. */
 		if (ostate >= IEEE80211_S_ASSOC) IOSleep(10);
+		if (mwx_is_connac3(sc))
+			mwx_c3_join_roc_abort(sc);
 		mt7921_mac_sta_remove(sc);
 	}
 
@@ -2120,7 +2195,8 @@ mwx_newstate_task(void *ptr)
             ic->ic_join_diag.InfraPSAtStart = mwx_infra_ps(sc);
         mwx_set_infra_ps(sc, false);
 		mwx_apply_phy_knobs(sc);
-		rv = mt7921_set_channel(sc);
+		rv = mwx_is_connac3(sc) ? mwx_c3_join_prepare(sc) :
+		    mt7921_set_channel(sc);
 		if (rv)
 			break;
 		mwx_mcu_set_deep_sleep(sc, 0);
@@ -2139,7 +2215,11 @@ mwx_newstate_task(void *ptr)
 		 * firmware miss Association Responses from APs that take
 		 * more than a few ms to answer (Linux keeps the chip awake
 		 * with a JOIN ROC for the whole auth/assoc exchange).
+		 * Connac3 needs that ROC to stay on the AP's channel: take a
+		 * new one for the association, as mt7925_mgd_prepare_tx.
 		 */
+		if (mwx_is_connac3(sc))
+			mwx_c3_join_roc(sc);
 		break;
     case IEEE80211_S_RUN:
         if (ic->ic_join_diag.Active) ic->ic_join_diag.RunTaskAtUS = mtk_join_now();
@@ -2149,7 +2229,8 @@ mwx_newstate_task(void *ptr)
 		mt7921_mcu_hw_scan_cancel(sc);
 		mwx_mcu_set_deep_sleep(sc, 0);
 		mwx_set_bss_bw(sc, ic->ic_bss);
-		if (sc->sc_bss_bw != CMD_CBW_20MHZ) {
+		/* Connac3 takes the width with BSS_INFO's RLM TLV. */
+		if (sc->sc_bss_bw != CMD_CBW_20MHZ && !mwx_is_connac3(sc)) {
 			rv = mt7921_set_channel(sc);
 			MWX_DEV_LOG(sc, "run channel switch bw=%u center=%u rv=%d\n",
 			    sc->sc_bss_bw, sc->sc_bss_center, rv);
@@ -2181,6 +2262,9 @@ mwx_newstate_task(void *ptr)
 		 * Apply the negotiated slot time after firmware BSS/peer setup. */
 		mt7921_mac_set_timing(sc);
 		mt7921_mcu_set_rts_thresh(sc, 0x92b, 0);
+		/* mt7925_mgd_complete_tx */
+		if (mwx_is_connac3(sc))
+			mwx_c3_join_roc_abort(sc);
 		break;
 	}
 
@@ -3474,6 +3558,8 @@ mwx_mcu_set_hif_suspend(struct mwx_softc *sc, int suspend)
 		} __packed hif_suspend;
 	} __packed req = {};
 
+	if (mwx_is_connac3(sc))
+		return mwx_c3_set_hif_suspend(sc, suspend);
 	req.hdr.hif_type = 2;
 	req.hif_suspend.tag = htole16(0);
 	req.hif_suspend.len = htole16(sizeof(req.hif_suspend));
@@ -3542,6 +3628,9 @@ mwx_sys_suspend(struct mwx_softc *sc)
 	if ((rv = mwx_mcu_drv_pmctrl(sc)) != 0)
 		return rv;
 	sc->sc_syspm_last_step = MWX_SYSPM_STEP_HIF;
+	/* mt7925_pci_suspend asks for deep sleep before HIF suspend. */
+	if (mwx_is_connac3(sc))
+		mwx_mcu_set_deep_sleep(sc, 1);
 	if ((rv = mwx_mcu_set_hif_suspend(sc, 1)) != 0) {
 		/* The firmware keeps running; wake re-initialises it anyway. */
 		MWX_DEV_LOG(sc, "syspm: HIF suspend failed error=%d\n", rv);
@@ -3549,7 +3638,8 @@ mwx_sys_suspend(struct mwx_softc *sc)
 	}
 	/* Always deep sleep while suspended (no response is awaited; the
 	 * DMA idle poll below lets the command leave the ring). */
-	mwx_mcu_set_deep_sleep(sc, 1);
+	if (!mwx_is_connac3(sc))
+		mwx_mcu_set_deep_sleep(sc, 1);
 	sc->sc_syspm_last_step = MWX_SYSPM_STEP_DMA_IDLE;
 	sc->sc_sys_suspended = 1;
 	OSSynchronizeIO();
@@ -3639,6 +3729,9 @@ mwx_sys_resume(struct mwx_softc *sc)
 		MWX_DEV_LOG(sc, "syspm: HIF resume failed error=%d\n", rv2);
 		return mwx_sys_resume_reload(sc, "HIF resume failed");
 	}
+	/* _mt7925_pci_resume restores full power after HIF resume. */
+	if (mwx_is_connac3(sc))
+		mwx_mcu_set_deep_sleep(sc, 0);
 	sc->sc_syspm_last_step = MWX_SYSPM_STEP_DONE;
 	return 0;
 }
@@ -4639,7 +4732,8 @@ mwx_dma_rx_process(struct mwx_softc *sc, struct mbuf_list *ml)
 				for (i = 0; i < records; i++)
 					mwx_c3_mac_add_txs(sc, mtod(m, const uint8_t *) +
 					    MTK_WLAN_C3_TXS_HEADER +
-					    i * MTK_WLAN_C3_TXS_RECORD);
+					    i * MTK_WLAN_C3_TXS_RECORD,
+					    MTK_WLAN_C3_TXS_RECORD);
 				m_freem(m);
 				break;
 			}
@@ -5025,8 +5119,14 @@ mwx_mcu_send_mbuf(struct mwx_softc *sc, uint32_t cmd, struct mbuf *m, int *seqp)
 		// Linux connac2 requests an ACK for ROC acquire/abort even when
 		// remain-on-channel waits only for the separate unsolicited grant.
 		// Request that same wire contract without adding a synchronous wait.
-		uni_txd->option = (seqp || mcu_cmd == 0x27) ? MCU_CMD_UNI_EXT_ACK :
-		    (MCU_CMD_UNI | MCU_CMD_QUERY);
+		// Connac3 asks for an ACK whether or not the caller waits, as
+		// mt7925_mcu_fill_message does; an unawaited one is dropped.
+		if (mwx_is_connac3(sc))
+			uni_txd->option = mtk_wlan_c3_uni_option(mcu_cmd,
+			    (cmd & MCU_CMD_FIELD_QUERY) != 0);
+		else
+			uni_txd->option = (seqp || mcu_cmd == 0x27) ?
+			    MCU_CMD_UNI_EXT_ACK : (MCU_CMD_UNI | MCU_CMD_QUERY);
 		uni_txd->cid = htole16(mcu_cmd);
 		uni_txd->s2d_index = CMD_S2D_IDX_H2N;
 		uni_txd->pkt_type = MCU_PKT_ID;
@@ -5230,31 +5330,203 @@ static bool mwx_awdl_roc_command_result(mwx_softc *sc,const uint8_t *p,size_t n,
     return true;
 }
 
-/* Outside any uint8_t event id: routes Connac3 responses to the default
- * (sequence-matched) case of the legacy switch. */
-#define MWX_C3_MCU_RESPONSE	0x100
-
 /*
- * Unsolicited Connac3 events after the RXD and event header. The ROC grant
- * is consumed before this point. Takes ownership of m.
+ * Unsolicited Connac3 event (mt7925_mcu_uni_rx_unsolicited_event); payload
+ * is the event after its 44-byte header.
  */
 static void
-mwx_c3_mcu_unsolicited(struct mwx_softc *sc, struct mbuf *m, uint8_t eid)
+mwx_c3_mcu_unsolicited(struct mwx_softc *sc, uint8_t eid,
+    const uint8_t *payload, size_t len)
 {
-	switch (eid) {
-	case MCU_UNI_EVENT_COREDUMP:
+	switch (mtk_wlan_c3_event_classify(eid, true)) {
+	case MTK_WLAN_C3_UNSOL_HIF_CTRL: {
+		mtk_wlan_c3_hif_ctrl_event ev;
+
+		if (mtk_wlan_c3_parse_hif_ctrl(payload, len, &ev) != 0 ||
+		    !ev.present)
+			break;
+		if (!ev.traffic_idle && ev.suspended)
+			MWX_DEV_LOG(sc, "HIF suspend with traffic tx=%u rx=%u\n",
+			    ev.tx_traffic, ev.rx_traffic);
+		sc->sc_c3_hif_state = ev.suspended ? MWX_C3_HIF_SUSPENDED :
+		    MWX_C3_HIF_RESUMED;
+		wakeup((void *)&sc->sc_c3_hif_state);
+		break;
+	}
+	case MTK_WLAN_C3_UNSOL_ROC: {
+		mtk_wlan_c3_roc_event ev;
+		uint64_t ns;
+
+		if (mtk_wlan_c3_parse_roc(payload, len, &ev) == 0 &&
+		    ev.has_grant && ev.grant.req_type == MTK_WLAN_C3_ROC_REQ_JOIN &&
+		    ev.grant.bss_idx == sc->sc_vif.idx) {
+			mwx_c3_join_grant(sc, &ev.grant);
+			break;
+		}
+		/* The Connac3 grant TLV keeps the Connac2 layout (tag 0,
+		 * 20 bytes), which the AWDL reservation decodes itself. */
+		absolutetime_to_nanoseconds(mach_absolute_time(), &ns);
+		mwx_awdl_roc_event(sc, payload, len, ns / 1000);
+		break;
+	}
+	case MTK_WLAN_C3_UNSOL_MBMC: {
+		mtk_wlan_c3_mbmc ev;
+
+		if (mtk_wlan_c3_parse_mbmc(payload, len, &ev) == 0 && ev.present)
+			MWX_DEV_LOG(sc, "MBMC enabled=%u band=%u\n", ev.enabled,
+			    ev.band);
+		break;
+	}
+	case MTK_WLAN_C3_UNSOL_SCAN_DONE: {
+		mtk_wlan_c3_scan_done ev;
+
+		if (mtk_wlan_c3_parse_scan_done(payload, len, &ev) == 0)
+			mwx_c3_scan_done(sc, &ev);
+		break;
+	}
+	case MTK_WLAN_C3_UNSOL_TX_DONE: {
+		mtk_wlan_c3_tx_done_iter it;
+		mtk_wlan_c3_txs_raw raw;
+
+		if (mtk_wlan_c3_tx_done_begin(payload, len, &it) != 0)
+			break;
+		while (mtk_wlan_c3_tx_done_next(&it, &raw))
+			mwx_c3_mac_add_txs(sc, raw.txs, raw.len);
+		break;
+	}
+	case MTK_WLAN_C3_UNSOL_BEACON_LOSS: {
+		mtk_wlan_c3_beacon_loss ev;
+
+		if (mtk_wlan_c3_parse_beacon_loss(payload, len, &ev) == 0)
+			mwx_c3_beacon_loss(sc, &ev);
+		break;
+	}
+	case MTK_WLAN_C3_UNSOL_RSSI_MONITOR: {
+		mtk_wlan_c3_rssi_monitor ev;
+
+		/* No CQM client in this stack: kept for diagnostics only. */
+		if (mtk_wlan_c3_parse_rssi_monitor(payload, len, &ev) == 0 &&
+		    ev.present)
+			sc->sc_c3_rssi = ev.rssi;
+		break;
+	}
+	case MTK_WLAN_C3_UNSOL_COREDUMP:
 		if (!sc->sc_resetting)
 			printf("%s: coredump event\n", DEVNAME(sc));
 		mwx_reset(sc);
 		break;
+	case MTK_WLAN_C3_UNSOL_FW_LOG:
+	case MTK_WLAN_C3_UNSOL_NAN:
+		break;
 	default:
-		/* TODO(connac3): scan done, beacon loss, HIF control, TX done,
-		 * MBMC and RSSI monitor (rust/mtk-wlan/src/connac3/mcu/events.rs). */
 		sc->sc_c3_unhandled_events++;
 		sc->sc_c3_last_unhandled_eid = eid;
 		break;
 	}
-	m_freem(m);
+}
+
+/*
+ * Connac3 MCU event (mt7925_mcu_rx_event, mt7925_mcu_parse_response).
+ * Solicited events complete the waiter of their sequence number; for the
+ * commands Linux checks, the status must name the waiter's command id, and
+ * a response to another command is dropped as Linux retries on -EAGAIN.
+ */
+static void
+mwx_c3_mcu_rx_event(struct mwx_softc *sc, struct mbuf *m)
+{
+	mtk_wlan_c3_event ev;
+	const uint8_t *p;
+	uint32_t cmd, status = 0;
+	uint64_t cookie, ns;
+	size_t len;
+	int rv;
+
+	if ((m = m_pullup(m, MTK_WLAN_C3_EVENT_HEADER)) == NULL)
+		return;
+	/* The event length field follows the RXD and counts from there. */
+	p = mtod(m, const uint8_t *);
+	len = MIN((size_t)mbuf_pkthdr_len(m), MT7925_MCU_RXD_SIZE +
+	    (size_t)(p[MT7925_MCU_RXD_SIZE] | p[MT7925_MCU_RXD_SIZE + 1] << 8));
+	if (len < MTK_WLAN_C3_EVENT_HEADER ||
+	    (m = m_pullup(m, len)) == NULL) {
+		if (m != NULL)
+			m_freem(m);
+		return;
+	}
+	p = mtod(m, const uint8_t *);
+	if (mtk_wlan_c3_event_parse(p, len, &ev) != 0) {
+		m_freem(m);
+		return;
+	}
+	sc->sc_mcu_events++;
+	sc->sc_last_mcu_eid = ev.eid;
+
+	if (ev.unsolicited) {
+		mwx_c3_mcu_unsolicited(sc, ev.eid, p + ev.payload_offset,
+		    ev.payload_len);
+		m_freem(m);
+		return;
+	}
+	if (ev.eid == MCU_UNI_EVENT_RESULT && (ev.option & MCU_UNI_CMD_EVENT)) {
+		absolutetime_to_nanoseconds(mach_absolute_time(), &ns);
+		if (mwx_awdl_roc_command_result(sc, p + ev.payload_offset,
+		    ev.payload_len, ns / 1000)) {
+			m_freem(m);
+			return;
+		}
+	}
+
+	if (ev.seq == 0 || ev.seq >= nitems(sc->sc_mcu_wait)) {
+		sc->sc_mcu_bad_seq++;
+		m_freem(m);
+		return;
+	}
+	IOLockLock(mwx_txq_lock);
+	if (!sc->sc_mcu_wait[ev.seq].mcu_busy ||
+	    !sc->sc_mcu_wait[ev.seq].mcu_waiting ||
+	    sc->sc_mcu_wait[ev.seq].mcu_done) {
+		IOLockUnlock(mwx_txq_lock);
+		m_freem(m);
+		return;
+	}
+	cmd = sc->sc_mcu_wait[ev.seq].mcu_cmd;
+	cookie = sc->sc_mcu_wait[ev.seq].mcu_cookie;
+	IOLockUnlock(mwx_txq_lock);
+
+	if (cmd == MCU_CMD_PATCH_SEM_CONTROL || cmd == MCU_CMD_PATCH_FINISH_REQ) {
+		status = ev.ext_eid;
+	} else if (cmd & MCU_CMD_FIELD_UNI) {
+		uint16_t cid = cmd & MCU_CMD_FIELD_ID_MASK;
+
+		switch (cid) {
+		case MTK_WLAN_C3_CID_DEV_INFO_UPDATE:
+		case MTK_WLAN_C3_CID_BSS_INFO_UPDATE:
+		case MTK_WLAN_C3_CID_STA_REC_UPDATE:
+		case MTK_WLAN_C3_CID_OFFLOAD:
+		case MTK_WLAN_C3_CID_SUSPEND:
+			rv = mtk_wlan_c3_uni_status(p, len, cid, &status);
+			if (rv != 0) {
+				m_freem(m);
+				return;
+			}
+			break;
+		default:
+			break;
+		}
+	}
+
+	/* Waiters get the payload only. */
+	m_adj(m, (int)ev.payload_offset);
+	if (mbuf_pkthdr_len(m) > ev.payload_len)
+		m_adj(m, -(int)(mbuf_pkthdr_len(m) - ev.payload_len));
+	if (!mwx_mcu_complete_seq(sc, ev.seq, cmd, cookie, m, status)) {
+		m_freem(m);
+		return;
+	}
+	if (gMwxHal)
+		gMwxHal->mwxWakeup(&sc->sc_mcu_wait[ev.seq]);
+	else
+		wakeup(&sc->sc_mcu_wait[ev.seq]);
 }
 
 void
@@ -5265,7 +5537,11 @@ mwx_mcu_rx_event(struct mwx_softc *sc, struct mbuf *m)
 	uint8_t rxd_eid, rxd_ext_eid, rxd_seq, rxd_option;
 	int len, rxd_size;
 
-	rxd_size = mwx_is_connac3(sc) ? MT7925_MCU_RXD_SIZE : MT7921_MCU_RXD_SIZE;
+	if (mwx_is_connac3(sc)) {
+		mwx_c3_mcu_rx_event(sc, m);
+		return;
+	}
+	rxd_size = MT7921_MCU_RXD_SIZE;
 	if ((m = m_pullup(m, sizeof(*rxd) + rxd_size)) == NULL)
 		return;
 	m_adj(m, rxd_size);
@@ -5305,14 +5581,7 @@ mwx_mcu_rx_event(struct mwx_softc *sc, struct mbuf *m)
         }
     }
 
-	/* Connac3 events use unified ids that collide with the legacy ones
-	 * below; everything solicited is a command response. */
-	if (mwx_is_connac3(sc) && (rxd_option & MCU_UNI_CMD_UNSOLICITED_EVENT)) {
-		mwx_c3_mcu_unsolicited(sc, m, rxd_eid);
-		return;
-	}
-
-	switch (mwx_is_connac3(sc) ? MWX_C3_MCU_RESPONSE : rxd_eid) {
+	switch (rxd_eid) {
 	case MCU_EVENT_SCHED_SCAN_DONE:
 	case MCU_EVENT_SCAN_DONE:
 		mt7921_mcu_scan_event(sc, m);
@@ -6012,6 +6281,8 @@ mwx_init_hardware(struct mwx_softc *sc)
 	}
 	MWX_DEV_LOG(sc, "hardware init EEPROM setup ok\n");
 	mwx_mac_init(sc);
+	if (mwx_is_connac3(sc))
+		mwx_c3_init_hardware(sc);
 
 	sc->sc_vif.vif_mn.wcid = MWX_WTBL_RESERVED;
 
@@ -6070,6 +6341,9 @@ mt7921_mcu_init(struct mwx_softc *sc)
 		return rv;
 	}
 	MWX_DEV_LOG(sc, "MCU init NIC capability ok\n");
+	/* mt7925_run_firmware loads the CLC tables here. */
+	if (mwx_is_connac3(sc))
+		mwx_c3_set_clc(sc);
 	if ((rv = mt7921_mcu_fw_log_2_host(sc, 1)) != 0) {
 		MWX_DEV_LOG(sc, "MCU init firmware log enable failed error=%d\n",
 		    rv);
@@ -6558,6 +6832,8 @@ mt7921_mcu_get_nic_capability(struct mwx_softc *sc)
 	struct mbuf *m;
 	int rv, seq, count, i;
 
+	if (mwx_is_connac3(sc))
+		return mwx_c3_get_nic_capability(sc);
 	sc->sc_capa.phy_valid = false;
 	memset(&sc->sc_capa.phy, 0, sizeof(sc->sc_capa.phy));
 	rv = mwx_mcu_send_msg(sc, MCU_CE_CMD_GET_NIC_CAPAB, NULL, 0, &seq);
@@ -6639,6 +6915,8 @@ mt7921_mcu_get_nic_capability(struct mwx_softc *sc)
 int
 mt7921_mcu_fw_log_2_host(struct mwx_softc *sc, uint8_t ctrl)
 {
+	if (mwx_is_connac3(sc))
+		return mwx_c3_fw_log(sc, ctrl);
 	struct {
 		uint8_t	ctrl;
 		uint8_t	pad[3];
@@ -6653,6 +6931,8 @@ mt7921_mcu_fw_log_2_host(struct mwx_softc *sc, uint8_t ctrl)
 int
 mt7921_mcu_set_eeprom(struct mwx_softc *sc)
 {
+	if (mwx_is_connac3(sc))
+		return mwx_c3_set_eeprom(sc);
 	struct req_hdr {
 		uint8_t	buffer_mode;
 		uint8_t	format;
@@ -6669,6 +6949,8 @@ mt7921_mcu_set_eeprom(struct mwx_softc *sc)
 int
 mt7921_mcu_set_rts_thresh(struct mwx_softc *sc, uint32_t val, uint8_t band)
 {
+	if (mwx_is_connac3(sc))
+		return mwx_c3_set_rts_thresh(sc, val);
 	struct {
 		uint8_t		prot_idx;
 		uint8_t		band;
@@ -6689,6 +6971,8 @@ mt7921_mcu_set_rts_thresh(struct mwx_softc *sc, uint32_t val, uint8_t band)
 int
 mwx_mcu_set_deep_sleep(struct mwx_softc *sc, int ena)
 {
+	if (mwx_is_connac3(sc))
+		return mwx_c3_set_deep_sleep(sc, ena);
 	struct mwx_connac_config req = {
 		.resp_type = 0,
 	};
@@ -6793,14 +7077,14 @@ mt7921_mcu_tx_done_event(struct mwx_softc *sc, struct mbuf *m)
  * Connac2 records.
  */
 static void
-mwx_c3_mac_add_txs(struct mwx_softc *sc, const uint8_t *record)
+mwx_c3_mac_add_txs(struct mwx_softc *sc, const uint8_t *record, size_t len)
 {
 	struct ieee80211com *ic = &sc->sc_ic;
 	struct ieee80211_node *ni = ic->ic_bss;
 	mtk_wlan_tx_status st;
 	uint32_t mode, mcs, nss;
 
-	if (!mtk_wlan_c3_txs_parse(record, MTK_WLAN_C3_TXS_RECORD, &st))
+	if (!mtk_wlan_c3_txs_parse(record, len, &st))
 		return;
 	if (st.format > 1 || st.pid < MT_PACKET_ID_FIRST || ni == NULL ||
 	    st.wcid != ((struct mwx_node *)ni)->wcid ||
@@ -7213,7 +7497,8 @@ mt7921_mcu_hw_scan(struct mwx_softc *sc, int bgscan)
 	    le32toh(req->scan_func), req->ssid_type, req->ssids_num,
 	    req->ext_ssids_num, req->ssid_type_ext);
 
-	rv = mwx_mcu_send_mbuf(sc, MCU_CE_CMD_START_HW_SCAN, m, NULL);
+	rv = mwx_is_connac3(sc) ? mwx_c3_hw_scan_send(sc, m) :
+	    mwx_mcu_send_mbuf(sc, MCU_CE_CMD_START_HW_SCAN, m, NULL);
 	if (rv != 0) {
 		sc->sc_flags &= ~(MWX_FLAG_SCANNING | MWX_FLAG_BGSCAN);
 		ic->ic_wcl_scan_inflight = false;
@@ -7231,6 +7516,8 @@ mt7921_mcu_hw_scan(struct mwx_softc *sc, int bgscan)
 int
 mt7921_mcu_hw_scan_cancel(struct mwx_softc *sc)
 {
+	if (mwx_is_connac3(sc))
+		return mwx_c3_hw_scan_cancel(sc);
 	struct {
 		uint8_t		seq_num;
 		uint8_t		is_ext_channel;
@@ -7649,6 +7936,9 @@ mwx_scan_chunk_task(void *arg)
 int
 mt7921_mcu_set_mac_enable(struct mwx_softc *sc, int band, int enable)
 {
+	/* Connac3 firmware has no MAC_INIT_CTRL; mt7925 never sends one. */
+	if (mwx_is_connac3(sc))
+		return 0;
 	struct {
 		uint8_t		enable;
 		uint8_t		band;
@@ -7692,6 +7982,8 @@ mt7921_mcu_set_channel_domain(struct mwx_softc *sc)
 	int i, len, rv;
 	int n_2ch = 0, n_5ch = 0, n_6ch = 0;
 
+	if (mwx_is_connac3(sc))
+		return mwx_c3_set_channel_domain(sc);
 	len = sizeof(*hdr) + (MWX_NUM_2GHZ_CHANNELS + MWX_NUM_5GHZ_CHANNELS +
 	    MWX_NUM_6GHZ_CHANNELS) * sizeof(*channel);
 	m = mwx_mcu_alloc_msg(len);
@@ -7832,6 +8124,11 @@ mt7921_mcu_set_chan_info(struct mwx_softc *sc, int cmd)
 		.band_idx = 0,	/* XXX 0 or 1 */
 	};
 
+	/* Connac3 has no channel switch command: a JOIN ROC tunes for the
+	 * join, BSS_INFO's RLM TLV once associated, the sniffer config for
+	 * monitor mode. */
+	if (mwx_is_connac3(sc))
+		return 0;
 	if (sc->sc_ic.ic_opmode == IEEE80211_M_STA && sc->sc_ic.ic_bss != NULL)
 		channel = sc->sc_ic.ic_bss->ni_chan;
 	else
@@ -7996,6 +8293,8 @@ mt7921_mcu_set_rate_txpower(struct mwx_softc *sc)
 	};
 	int rv = 0;
 
+	if (mwx_is_connac3(sc))
+		return mwx_c3_set_rate_txpower(sc);
 	if (sc->sc_capa.has_2ghz)
 		rv = mt7921_mcu_rate_txpower_band(sc, MT_TX_PWR_BAND_2GHZ,
 		    chan_list_2ghz, nitems(chan_list_2ghz),
@@ -8015,6 +8314,10 @@ mt7921_mac_reset_counters(struct mwx_softc *sc)
 {
 	int i;
 
+	if (mwx_is_connac3(sc)) {
+		mwx_c3_reset_counters(sc);
+		return;
+	}
 	for (i = 0; i < 4; i++) {
 		mwx_read(sc, MT_TX_AGG_CNT(0, i));
 		mwx_read(sc, MT_TX_AGG_CNT2(0, i));
@@ -8041,6 +8344,10 @@ mt7921_mac_set_timing(struct mwx_softc *sc)
 	uint32_t cck = MT_TIMEOUT_CCK_DEF_VAL;
 	uint32_t ofdm = MT_TIMEOUT_OFDM_DEF_VAL;
 	uint32_t offset;
+	if (mwx_is_connac3(sc)) {
+		mwx_c3_set_timing(sc);
+		return;
+	}
 	if (channel == NULL || channel == IEEE80211_CHAN_ANYC)
 		return;
 	/* MtkWireless: match MT76 mt792x_mac_set_timeing's current band.
@@ -8152,6 +8459,9 @@ mt7921_mcu_uni_add_dev(struct mwx_softc *sc, struct mwx_vif *mvif,
 	void *data;
     const uint32_t awdlEpoch = sc->sc_awdl_epoch;
 
+	if (mwx_is_connac3(sc))
+		return mwx_c3_add_dev(sc, mvif, mn, enable);
+
 	if (mvif == &sc->sc_awdl_vif) {
         // MT7921 firmware rejects the IBSS BSS (0xc00000bb on this card).
         // Match MT76's NL80211_IFTYPE_P2P_DEVICE constructor: AP|P2P
@@ -8255,6 +8565,8 @@ mt7921_mcu_set_sniffer(struct mwx_softc *sc, int enable)
 		},
 	};
 
+	if (mwx_is_connac3(sc))
+		return mwx_c3_set_sniffer(sc, enable);
 	return mwx_mcu_send_wait(sc, MCU_UNI_CMD_SNIFFER, &req, sizeof(req));
 }
 
@@ -8263,6 +8575,8 @@ mt7921_mcu_set_beacon_filter(struct mwx_softc *sc, int enable)
 {
 	int rv;
 
+	if (mwx_is_connac3(sc))
+		return mwx_c3_set_beacon_filter(sc, enable);
 	if (enable) {
 #ifdef NOTYET
 		rv = mt7921_mcu_uni_bss_bcnft(dev, vif, true);
@@ -8302,6 +8616,8 @@ mt7921_mcu_set_rxfilter(struct mwx_softc *sc, uint32_t fif, uint8_t bit_op,
 		.bit_op = bit_op,
 	};
 
+	if (mwx_is_connac3(sc))
+		return mwx_c3_set_rxfilter(sc, fif, bit_op, bit_map);
 	return mwx_mcu_send_msg(sc, MCU_CE_CMD_SET_RX_FILTER, &req,
 	    sizeof(req), NULL);
 }
@@ -8369,6 +8685,8 @@ mwx_edca_task(void *arg)
 int
 mt7921_mcu_set_tx(struct mwx_softc *sc, struct mwx_vif *mvif)
 {
+	if (mwx_is_connac3(sc))
+		return mwx_c3_set_tx(sc, mvif);
 	struct ieee80211com *ic = &sc->sc_ic;
 	int awdlEdcaArg = 1;
 	if (mvif == &sc->sc_awdl_vif)
@@ -9423,6 +9741,8 @@ mt7921_set_channel(struct mwx_softc *sc)
 {
 	int rv;
 
+	if (mwx_is_connac3(sc))
+		return mwx_c3_set_channel(sc);
 	/* stop queues, block other configs (MT76_RESET) */
 	// XXX NOTYET mt76_set_channel(sc);
 
@@ -9993,6 +10313,8 @@ mt7921_mac_sta_remove(struct mwx_softc *sc)
 	uint16_t tlvnum = 0, wcid = sc->sc_sta_wcid;
 	int rv;
 
+	if (mwx_is_connac3(sc))
+		return mwx_c3_sta_remove(sc);
 	if (wcid == 0)
 		return 0;
 	sc->sc_sta_wcid = 0;
@@ -10034,6 +10356,8 @@ mt7921_mac_sta_update(struct mwx_softc *sc, struct ieee80211_node *ni,
 	uint16_t tlvnum = 0, wnum = 0;
 	int wlen = 0;
 
+	if (mwx_is_connac3(sc))
+		return ni != NULL && add ? mwx_c3_sta_add(sc, ni) : EINVAL;
 	m = mwx_alloc_sta_req_tlv(sizeof(struct sta_req_hdr));
 	if (m == NULL)
 		return ENOBUFS;
@@ -10194,6 +10518,8 @@ mt7921_mcu_sta_key_update(struct mwx_softc *sc, struct ieee80211_node *ni,
 	uint16_t tlvnum = 0, wcid = 0;
 	uint8_t muar_idx = 0;
 
+	if (mwx_is_connac3(sc))
+		return mwx_c3_key_update(sc, ni, k);
 	if (ni == NULL) {
 		ni = sc->sc_ic.ic_bss;
 		mn = (struct mwx_node *)ni;
@@ -10255,6 +10581,10 @@ mt7921_mcu_sta_key_delete(struct mwx_softc *sc, struct ieee80211_node *ni,
 	uint16_t tlvnum = 0, wcid = 0;
 	uint8_t muar_idx = 0;
 
+	if (mwx_is_connac3(sc)) {
+		mwx_c3_key_delete(sc, ni, k);
+		return;
+	}
 	if (ni == NULL) {
 		ni = sc->sc_ic.ic_bss;
 		mn = (struct mwx_node *)ni;
@@ -10295,6 +10625,1586 @@ mt7921_mcu_sta_key_delete(struct mwx_softc *sc, struct ieee80211_node *ni,
 		return;
 
 	mwx_mcu_send_mbuf(sc, MCU_UNI_CMD_STA_REC_UPDATE, m, NULL);
+}
+
+/*
+ * Connac3 (MT7925 / MT7927) MCU commands. The bodies come from the Rust
+ * builders in rust/mtk-wlan/src/connac3/mcu; each function names the
+ * mt7925 function it follows. Waits follow Linux except where the Connac2
+ * caller may run outside the task queue (scan, key delete, slot updates).
+ */
+#define MWX_C3_QUERY	0x1
+#define MWX_C3_NOWAIT	0x2
+
+/* Linux waits 4 s for a JOIN grant. Keep most of airportd's ~10 s join
+ * budget for authentication when none comes. */
+#define MWX_C3_JOIN_ROC_WAIT_MS	1000
+#define MWX_C3_JOIN_ROC_MS	1000
+#define MWX_C3_HIF_WAIT_MS	3000
+#define MWX_C3_STA_REC_MAX	1024
+
+static void
+mwx_c3_zero(void *p, size_t len)
+{
+	volatile uint8_t *v = (volatile uint8_t *)p;
+
+	while (len--)
+		*v++ = 0;
+}
+
+/*
+ * Builds one command body straight into its mbuf with build(buf, cap,
+ * &written) and sends it as unified command cid. HIF_CTRL and CHIP_CONFIG
+ * settings are never acknowledged, so they are not waited for; a query
+ * always is, and resp then receives the response payload.
+ */
+template <typename Build>
+static int
+mwx_c3_mcu_cmd(struct mwx_softc *sc, uint16_t cid, size_t cap, int flags,
+    uint32_t *status, struct mbuf **resp, Build build)
+{
+	const bool query = (flags & MWX_C3_QUERY) != 0;
+	struct mbuf *m;
+	size_t written = 0;
+	uint32_t cmd, st = 0;
+	int rv, seq;
+
+	if (status != NULL)
+		*status = 0;
+	if (resp != NULL)
+		*resp = NULL;
+	if (sc->sc_sys_suspended && cid != MTK_WLAN_C3_CID_HIF_CTRL)
+		return EBUSY;
+	if ((m = mwx_mcu_alloc_msg(cap)) == NULL)
+		return ENOMEM;
+	rv = build(mtod(m, uint8_t *), cap, &written);
+	if (rv != 0) {
+		m_freem(m);
+		return rv;
+	}
+	mwx_mcu_set_len(m, mtod(m, uint8_t *) + written);
+	cmd = MCU_CMD_FIELD_UNI | cid | (query ? MCU_CMD_FIELD_QUERY : 0);
+	if ((flags & MWX_C3_NOWAIT) ||
+	    (!query && !mtk_wlan_c3_expects_response(cid)))
+		return mwx_mcu_send_mbuf(sc, cmd, m, NULL);
+	if ((rv = mwx_mcu_send_mbuf(sc, cmd, m, &seq)) != 0)
+		return rv;
+	if (resp != NULL)
+		return mwx_mcu_wait_resp_msg(sc, cmd, seq, resp);
+	rv = mwx_mcu_wait_resp_int(sc, cmd, seq, &st);
+	if (status != NULL)
+		*status = st;
+	return rv;
+}
+
+/* Sends len bytes already built elsewhere. */
+static int
+mwx_c3_mcu_send(struct mwx_softc *sc, uint16_t cid, const uint8_t *body,
+    size_t len, int flags, uint32_t *status)
+{
+	return mwx_c3_mcu_cmd(sc, cid, len, flags, status, NULL,
+	    [&](uint8_t *buf, size_t cap, size_t *written) -> int32_t {
+		memcpy(buf, body, len);
+		*written = len;
+		return 0;
+	});
+}
+
+static int
+mwx_c3_status(int rv, uint32_t status)
+{
+	return rv != 0 ? rv : status != 0 ? EIO : 0;
+}
+
+/* BAND_* (net80211 order) and FW_BAND_* of a channel. */
+static uint8_t
+mwx_c3_band(const struct ieee80211_channel *c)
+{
+	if (IEEE80211_IS_CHAN_2GHZ(c))
+		return MTK_WLAN_C3_BAND_2GHZ;
+	return IEEE80211_IS_CHAN_6GHZ(c) ? MTK_WLAN_C3_BAND_6GHZ :
+	    MTK_WLAN_C3_BAND_5GHZ;
+}
+
+static uint8_t
+mwx_c3_fw_band(const struct ieee80211_channel *c)
+{
+	uint8_t band = MTK_WLAN_C3_FW_BAND_2GHZ;
+
+	mtk_wlan_c3_fw_band(mwx_c3_band(c), &band);
+	return band;
+}
+
+static uint8_t
+mwx_c3_width(uint8_t cbw)
+{
+	switch (cbw) {
+	case CMD_CBW_40MHZ:
+		return MTK_WLAN_C3_WIDTH_40;
+	case CMD_CBW_80MHZ:
+		return MTK_WLAN_C3_WIDTH_80;
+	case CMD_CBW_160MHZ:
+		return MTK_WLAN_C3_WIDTH_160;
+	case CMD_CBW_8080MHZ:
+		return MTK_WLAN_C3_WIDTH_80P80;
+	default:
+		return MTK_WLAN_C3_WIDTH_20;
+	}
+}
+
+/* The channel as the RLM TLV takes it: c at width cbw around center. */
+static void
+mwx_c3_channel_params(struct mwx_softc *sc, const struct ieee80211_channel *c,
+    uint8_t cbw, uint8_t center, mtk_wlan_c3_channel_params *p)
+{
+	memset(p, 0, sizeof(*p));
+	p->band = mwx_c3_fw_band(c);
+	p->control_channel = ieee80211_chan2ieee(&sc->sc_ic,
+	    (struct ieee80211_channel *)c);
+	p->width = mwx_c3_width(cbw);
+	p->center_channel = cbw != CMD_CBW_20MHZ && center ? center :
+	    p->control_channel;
+	if (p->center_channel == p->control_channel)
+		p->width = MTK_WLAN_C3_WIDTH_20;
+	p->streams = MAX(1, sc->sc_capa.num_streams);
+}
+
+/* mt7925_mcu_get_nic_capability */
+static int
+mwx_c3_get_nic_capability(struct mwx_softc *sc)
+{
+	struct {
+		uint8_t		rsv[4];
+		uint16_t	tag;
+		uint16_t	len;
+	} __packed req = {
+		.tag = htole16(UNI_CHIP_CONFIG_NIC_CAPA),
+		.len = htole16(sizeof(req) - 4),
+	};
+	mtk_wlan_c3_nic_caps caps;
+	struct mbuf *m;
+	int rv;
+
+	sc->sc_capa.phy_valid = false;
+	memset(&sc->sc_capa.phy, 0, sizeof(sc->sc_capa.phy));
+	rv = mwx_c3_mcu_cmd(sc, MTK_WLAN_C3_CID_CHIP_CONFIG, sizeof(req),
+	    MWX_C3_QUERY, NULL, &m,
+	    [&](uint8_t *buf, size_t cap, size_t *written) -> int32_t {
+		memcpy(buf, &req, sizeof(req));
+		*written = sizeof(req);
+		return 0;
+	});
+	if (rv != 0)
+		return rv;
+	rv = mtk_wlan_c3_parse_nic_capability(mtod(m, const uint8_t *),
+	    mbuf_len(m), &caps);
+	m_freem(m);
+	if (rv != 0) {
+		printf("%s: NIC capability response malformed\n", DEVNAME(sc));
+		return EINVAL;
+	}
+	if (caps.has_mac_addr)
+		memcpy(sc->sc_lladdr, caps.mac_addr, ETHER_ADDR_LEN);
+	if (caps.has_phy) {
+		sc->sc_capa.phy = caps.phy;
+		sc->sc_capa.phy_valid = true;
+		sc->sc_capa.num_streams = MIN(caps.phy.nss, 4);
+		sc->sc_capa.antenna_mask = mtk_wlan_c3_nic_antenna_mask(&caps);
+		if (sc->sc_capa.antenna_mask == 0)
+			sc->sc_capa.antenna_mask =
+			    (1U << sc->sc_capa.num_streams) - 1;
+		sc->sc_capa.has_2ghz = caps.phy.hw_path & 0x01;
+		sc->sc_capa.has_5ghz = caps.phy.hw_path & 0x02;
+	}
+	/* 6 GHz is HE only and needs SAE-H2E; see mwx_6ghz_enabled. */
+	sc->sc_capa.has_6ghz = caps.has_6ghz && mwx_6ghz_enabled() &&
+	    (sc->sc_ic.ic_userflags & IEEE80211_F_HEON) != 0;
+	sc->sc_c3_chip_cap = caps.has_chip_cap ? caps.chip_cap : 0;
+	printf("%s: address %s\n", DEVNAME(sc), ether_sprintf(sc->sc_lladdr));
+	MWX_DEV_LOG(sc, "NIC capability nss=%u antenna=0x%x hw_path=0x%x 6ghz=%d chip_cap=0x%llx\n",
+	    sc->sc_capa.num_streams, sc->sc_capa.antenna_mask,
+	    caps.phy.hw_path, caps.has_6ghz, (unsigned long long)sc->sc_c3_chip_cap);
+	return 0;
+}
+
+/* mt7925_mcu_fw_log_2_host */
+static int
+mwx_c3_fw_log(struct mwx_softc *sc, uint8_t ctrl)
+{
+	return mwx_c3_mcu_cmd(sc, MTK_WLAN_C3_CID_WSYS_CONFIG, 16, 0, NULL, NULL,
+	    [&](uint8_t *buf, size_t cap, size_t *written) {
+		return mtk_wlan_c3_fw_log(ctrl, buf, cap, written);
+	});
+}
+
+/* mt7925_mcu_set_eeprom */
+static int
+mwx_c3_set_eeprom(struct mwx_softc *sc)
+{
+	return mwx_c3_mcu_cmd(sc, MTK_WLAN_C3_CID_EFUSE_CTRL, 32, 0, NULL, NULL,
+	    [&](uint8_t *buf, size_t cap, size_t *written) {
+		return mtk_wlan_c3_eeprom_efuse(buf, cap, written);
+	});
+}
+
+/* mt7925_mcu_read_eeprom */
+static int
+mwx_c3_read_eeprom(struct mwx_softc *sc, uint32_t offset, uint8_t *val)
+{
+	struct mbuf *m;
+	int rv;
+
+	rv = mwx_c3_mcu_cmd(sc, MTK_WLAN_C3_CID_EFUSE_CTRL, 64, MWX_C3_QUERY,
+	    NULL, &m, [&](uint8_t *buf, size_t cap, size_t *written) {
+		return mtk_wlan_c3_eeprom_read(offset, buf, cap, written);
+	});
+	if (rv != 0)
+		return rv;
+	rv = mtk_wlan_c3_parse_eeprom_read(mtod(m, const uint8_t *),
+	    mbuf_len(m), offset, val);
+	m_freem(m);
+	return rv;
+}
+
+/* mt7925_mcu_set_deep_sleep */
+static int
+mwx_c3_set_deep_sleep(struct mwx_softc *sc, int ena)
+{
+	/* MT7927's Wi-Fi and Bluetooth share the CONNINFRA power domain;
+	 * firmware deep sleep there crashes the Bluetooth firmware. */
+	if (ena && sc->sc_hwtype == MWX_HW_MT7927)
+		return 0;
+	return mwx_c3_mcu_cmd(sc, MTK_WLAN_C3_CID_CHIP_CONFIG, 384, 0, NULL,
+	    NULL, [&](uint8_t *buf, size_t cap, size_t *written) {
+		return mtk_wlan_c3_deep_sleep(ena != 0, buf, cap, written);
+	});
+}
+
+/* mt7925_mcu_set_rts_thresh */
+static int
+mwx_c3_set_rts_thresh(struct mwx_softc *sc, uint32_t val)
+{
+	return mwx_c3_mcu_cmd(sc, MTK_WLAN_C3_CID_BAND_CONFIG, 32, 0, NULL, NULL,
+	    [&](uint8_t *buf, size_t cap, size_t *written) {
+		return mtk_wlan_c3_rts_thresh(0, val, buf, cap, written);
+	});
+}
+
+/* mt7925_mcu_set_rxfilter; the PHY's band_idx is 0 on both chips. */
+static int
+mwx_c3_set_rxfilter(struct mwx_softc *sc, uint32_t fif, uint8_t bit_op,
+    uint32_t bit_map)
+{
+	return mwx_c3_mcu_cmd(sc, MTK_WLAN_C3_CID_BAND_CONFIG, 96, 0, NULL, NULL,
+	    [&](uint8_t *buf, size_t cap, size_t *written) {
+		return mtk_wlan_c3_rx_filter(0, fif, bit_op, bit_map, buf, cap,
+		    written);
+	});
+}
+
+static const struct ieee80211_channel *
+mwx_c3_cur_chan(struct mwx_softc *sc)
+{
+	struct ieee80211com *ic = &sc->sc_ic;
+
+	if (ic->ic_opmode == IEEE80211_M_STA && ic->ic_bss != NULL &&
+	    ic->ic_bss->ni_chan != NULL &&
+	    ic->ic_bss->ni_chan != IEEE80211_CHAN_ANYC)
+		return ic->ic_bss->ni_chan;
+	return ic->ic_ibss_chan;
+}
+
+/* mt7925_mcu_set_sniffer */
+static int
+mwx_c3_set_sniffer(struct mwx_softc *sc, int enable)
+{
+	const struct ieee80211_channel *c = mwx_c3_cur_chan(sc);
+	uint8_t band_idx = 0;
+
+	mtk_wlan_c3_sniffer_band_idx(sc->sc_hwtype == MWX_HW_MT7927,
+	    c != NULL ? mwx_c3_fw_band(c) : 0, &band_idx);
+	return mwx_c3_mcu_cmd(sc, MTK_WLAN_C3_CID_SNIFFER, 16, 0, NULL, NULL,
+	    [&](uint8_t *buf, size_t cap, size_t *written) {
+		return mtk_wlan_c3_sniffer_enable(band_idx, enable != 0, buf, cap,
+		    written);
+	});
+}
+
+/* mt7925_mcu_config_sniffer: the monitor channel, at 20 MHz. */
+static int
+mwx_c3_config_sniffer(struct mwx_softc *sc)
+{
+	const struct ieee80211_channel *c = mwx_c3_cur_chan(sc);
+	mtk_wlan_c3_sniffer_params p;
+
+	if (c == NULL)
+		return EINVAL;
+	memset(&p, 0, sizeof(p));
+	p.mt7927 = sc->sc_hwtype == MWX_HW_MT7927;
+	p.band = mwx_c3_fw_band(c);
+	p.width = MTK_WLAN_C3_WIDTH_20;
+	p.control_channel = p.center_channel = ieee80211_chan2ieee(&sc->sc_ic,
+	    (struct ieee80211_channel *)c);
+	return mwx_c3_mcu_cmd(sc, MTK_WLAN_C3_CID_SNIFFER, 64, 0, NULL, NULL,
+	    [&](uint8_t *buf, size_t cap, size_t *written) {
+		return mtk_wlan_c3_sniffer_config(&p, buf, cap, written);
+	});
+}
+
+/*
+ * mt7925_mcu_set_channel_domain, with the DFS channels flagged as
+ * mwx_preinit marked them (the firmware scans them passively).
+ */
+static int
+mwx_c3_set_channel_domain(struct mwx_softc *sc)
+{
+	struct ieee80211com *ic = &sc->sc_ic;
+	mtk_wlan_c3_domain_channel *ch;
+	mtk_wlan_c3_domain_params p;
+	size_t n = 0, max = MWX_NUM_2GHZ_CHANNELS + MWX_NUM_5GHZ_CHANNELS +
+	    MWX_NUM_6GHZ_CHANNELS;
+	int i, rv;
+
+	ch = (mtk_wlan_c3_domain_channel *)mallocarray(max, sizeof(*ch),
+	    M_DEVBUF, M_NOWAIT | M_ZERO);
+	if (ch == NULL)
+		return ENOMEM;
+	for (i = 0; i <= IEEE80211_CHAN_MAX && n < max; i++) {
+		struct ieee80211_channel *c = &ic->ic_channels[i];
+
+		if (c->ic_flags == 0)
+			continue;
+		ch[n].band = mwx_c3_band(c);
+		ch[n].channel = ieee80211_chan2ieee(ic, c);
+		ch[n].flags = mtk_wlan_c3_default_chan_flags(ch[n].band,
+		    ch[n].channel);
+		if (c->ic_flags & IEEE80211_CHAN_DFS)
+			ch[n].flags |= MTK_WLAN_C3_CHAN_FLAG_RADAR;
+		n++;
+	}
+	memset(&p, 0, sizeof(p));
+	memcpy(p.alpha2, sc->sc_alpha2, sizeof(p.alpha2));
+	p.bw_2g = MTK_WLAN_C3_DOMAIN_BW_20_40;
+	p.bw_5g = MTK_WLAN_C3_DOMAIN_BW_20_40_80_160;
+	p.bw_6g = MTK_WLAN_C3_DOMAIN_BW_20_40_80_160;
+	rv = mwx_c3_mcu_cmd(sc, MTK_WLAN_C3_CID_SET_DOMAIN_INFO, 16 + n * 8, 0,
+	    NULL, NULL, [&](uint8_t *buf, size_t cap, size_t *written) {
+		return mtk_wlan_c3_set_channel_domain(&p, ch, n, buf, cap,
+		    written);
+	});
+	free(ch, M_DEVBUF, max * sizeof(*ch));
+	return rv;
+}
+
+struct mwx_c3_power_ctx {
+	struct mwx_softc	*sc;
+	uint8_t			band;	/* BAND_* */
+};
+
+/* The fixed limits mt7921_mcu_build_sku sends, in Connac3's layout. */
+static int32_t
+mwx_c3_power_limits(void *arg, uint8_t channel,
+    mtk_wlan_c3_power_limits *out)
+{
+	const struct mwx_c3_power_ctx *ctx = (const struct mwx_c3_power_ctx *)arg;
+	const int8_t pwr = ctx->band == MTK_WLAN_C3_BAND_6GHZ ?
+	    MWX_6GHZ_LPI_POWER : 0x28;
+	int i;
+
+	if (ctx->band == MTK_WLAN_C3_BAND_2GHZ)
+		memset(out->cck, pwr, sizeof(out->cck));
+	memset(out->ofdm, pwr, sizeof(out->ofdm));
+	for (i = 0; i < 4; i++)
+		memset(out->mcs[i], pwr, sizeof(out->mcs[i]));
+	for (i = 0; i < 7; i++)
+		memset(out->ru[i], pwr, sizeof(out->ru[i]));
+	return 0;
+}
+
+static int32_t
+mwx_c3_send_power_limit(void *arg, const uint8_t *msg, size_t len)
+{
+	const struct mwx_c3_power_ctx *ctx = (const struct mwx_c3_power_ctx *)arg;
+
+	return mwx_c3_mcu_send(ctx->sc, MTK_WLAN_C3_CID_SET_POWER_LIMIT, msg,
+	    len, 0, NULL);
+}
+
+/* mt7925_mcu_set_rate_txpower */
+static int
+mwx_c3_set_rate_txpower(struct mwx_softc *sc)
+{
+	struct mwx_c3_power_ctx ctx = { sc, 0 };
+	const size_t cap = MTK_WLAN_C3_POWER_LIMIT_MSG_MAX;
+	uint8_t bands, *buf;
+	int rv = 0;
+
+	bands = mtk_wlan_c3_rate_txpower_bands(sc->sc_capa.has_2ghz,
+	    sc->sc_capa.has_5ghz, sc->sc_capa.has_6ghz, sc->sc_c3_clc_chan_conf);
+	if ((buf = (uint8_t *)malloc(cap, M_DEVBUF, M_NOWAIT | M_ZERO)) == NULL)
+		return ENOMEM;
+	for (ctx.band = MTK_WLAN_C3_BAND_2GHZ;
+	    ctx.band <= MTK_WLAN_C3_BAND_6GHZ && rv == 0; ctx.band++) {
+		if (!(bands & (1U << ctx.band)))
+			continue;
+		rv = mtk_wlan_c3_rate_txpower_band(ctx.band,
+		    (const uint8_t *)sc->sc_alpha2, mwx_c3_power_limits,
+		    mwx_c3_send_power_limit, &ctx, buf, cap);
+	}
+	free(buf, M_DEVBUF, cap);
+	return rv;
+}
+
+static int32_t
+mwx_c3_send_clc(void *arg, const uint8_t *msg, size_t len)
+{
+	return mwx_c3_mcu_send((struct mwx_softc *)arg,
+	    MTK_WLAN_C3_CID_SET_POWER_LIMIT, msg, len, 0, NULL);
+}
+
+/*
+ * mt7925_load_clc + mt7925_mcu_set_clc: the RAM image's CLC tables for
+ * the current country, matched against the EEPROM's hardware encap type.
+ * Without CLC the firmware keeps its defaults, so a failure only logs.
+ */
+static void
+mwx_c3_set_clc(struct mwx_softc *sc)
+{
+	const char *name = sc->sc_hwtype == MWX_HW_MT7927 ?
+	    MT7927_FIRMWARE_WM : MT7925_FIRMWARE_WM;
+	const size_t cap = MWX_FW_CHUNK;
+	u_char *image = NULL;
+	size_t len = 0;
+	uint8_t hw_encap = 0, *buf;
+	int rv;
+
+	sc->sc_c3_clc_chan_conf = 0xff;
+	if ((rv = mwx_c3_read_eeprom(sc, MTK_WLAN_C3_EE_HW_TYPE, &hw_encap)) != 0) {
+		MWX_DEV_LOG(sc, "CLC: EEPROM HW type read failed error=%d\n", rv);
+		return;
+	}
+	hw_encap &= MTK_WLAN_C3_EE_HW_TYPE_ENCAP;
+	if ((rv = loadfirmware(name, &image, &len)) != 0)
+		return;
+	if ((buf = (uint8_t *)malloc(cap, M_DEVBUF, M_NOWAIT | M_ZERO)) != NULL) {
+		rv = mtk_wlan_c3_set_clc(image, len, hw_encap,
+		    (const uint8_t *)sc->sc_alpha2, MTK_WLAN_C3_ENVIRON_ANY,
+		    &sc->sc_c3_clc_chan_conf, mwx_c3_send_clc, sc, buf, cap);
+		free(buf, M_DEVBUF, cap);
+	} else
+		rv = ENOMEM;
+	free(image, M_DEVBUF, len);
+	MWX_DEV_LOG(sc, "CLC hw_encap=%u chan_conf=0x%02x result=%d\n", hw_encap,
+	    sc->sc_c3_clc_chan_conf, rv);
+}
+
+/*
+ * Firmware setup after the EEPROM and MAC init (__mt7925_init_hardware,
+ * mt7925_register_device): MT7927 DBDC and thermal protection.
+ */
+static void
+mwx_c3_init_hardware(struct mwx_softc *sc)
+{
+	struct ieee80211com *ic = &sc->sc_ic;
+	unsigned i;
+	int rv;
+
+	if (sc->sc_hwtype == MWX_HW_MT7927) {
+		rv = mwx_c3_mcu_cmd(sc, MTK_WLAN_C3_CID_SET_DBDC_PARMS, 16, 0,
+		    NULL, NULL, [&](uint8_t *buf, size_t cap, size_t *written) {
+			return mtk_wlan_c3_dbdc(true, buf, cap, written);
+		});
+		if (rv != 0)
+			MWX_DEV_LOG(sc, "MT7927 DBDC enable failed error=%d\n", rv);
+	}
+	for (i = 0; i < MTK_WLAN_C3_THERMAL_PROTECT_MSGS; i++)
+		mwx_c3_mcu_cmd(sc, MTK_WLAN_C3_CID_CHIP_CONFIG, 384, 0, NULL, NULL,
+		    [&](uint8_t *buf, size_t cap, size_t *written) {
+			return mtk_wlan_c3_thermal_protect(i, buf, cap, written);
+		});
+	/* mt7925_mac_link_bss_add: firmware picks the band on MT7925; MT7927
+	 * names the band of the current channel. */
+	sc->sc_vif.band_idx = MTK_WLAN_C3_BAND_IDX_AUTO;
+	mtk_wlan_c3_initial_band_idx(ic->ic_bss && ic->ic_bss->ni_chan &&
+	    ic->ic_bss->ni_chan != IEEE80211_CHAN_ANYC ?
+	    mwx_c3_band(ic->ic_bss->ni_chan) : MTK_WLAN_C3_BAND_2GHZ,
+	    sc->sc_hwtype == MWX_HW_MT7927, &sc->sc_vif.band_idx);
+	sc->sc_c3_join_roc = false;
+	sc->sc_c3_bcn_filter = false;
+	sc->sc_c3_cipher = MTK_WLAN_C3_CIPHER_NONE;
+}
+
+/* Radio defaults of mwx_init_running (__mt7925_start, configure_filter). */
+static int
+mwx_c3_init_rx(struct mwx_softc *sc)
+{
+	int rv;
+
+	if (sc->sc_ic.ic_opmode == IEEE80211_M_MONITOR) {
+		if ((rv = mwx_c3_config_sniffer(sc)) != 0)
+			return rv;
+		rv = mwx_c3_set_sniffer(sc, 1);
+		MWX_DEV_LOG(sc, "init monitor sniffer enable returned %d\n", rv);
+		return mwx_c3_set_rxfilter(sc, MTK_WLAN_C3_FIF_ENABLE |
+		    MTK_WLAN_C3_FIF_OTHER_BSS | MTK_WLAN_C3_FIF_CONTROL |
+		    MTK_WLAN_C3_FIF_FCSFAIL, 0, 0);
+	}
+	rv = mwx_c3_set_sniffer(sc, 0);
+	MWX_DEV_LOG(sc, "init sniffer disable returned %d\n", rv);
+	if ((rv = mwx_c3_set_rxfilter(sc, MTK_WLAN_C3_FIF_ENABLE, 0, 0)) != 0)
+		return rv;
+	return mwx_c3_set_rts_thresh(sc, MTK_WLAN_C3_RTS_THRESH_DEFAULT);
+}
+
+/*
+ * mt792x_mac_reset_counters. The HAL's MT_BAND_ADDR index 0 is Linux's
+ * band 1, so Linux band b is index 1 - b; MT7927 reads the band of the
+ * current channel.
+ */
+static void
+mwx_c3_reset_counters(struct mwx_softc *sc)
+{
+	const int band = 1 - mwx_c3_band_idx(sc, mwx_c3_cur_chan(sc));
+	int i;
+
+	for (i = 0; i < 4; i++) {
+		mwx_read(sc, MT_TX_AGG_CNT(band, i));
+		mwx_read(sc, MT_TX_AGG_CNT2(band, i));
+	}
+	mwx_read(sc, MT_MIB_SDR9(band));
+	mwx_read(sc, MT_MIB_SDR36(band));
+	mwx_read(sc, MT_MIB_SDR37(band));
+	mwx_set(sc, MT_WF_RMAC_MIB_TIME0(band), MT_WF_RMAC_MIB_RXTIME_CLR);
+	mwx_set(sc, MT_WF_RMAC_MIB_AIRTIME0(band), MT_WF_RMAC_MIB_RXTIME_CLR);
+}
+
+/*
+ * mt7925_mcu_set_timing: the slot time through the IFS TLV; the firmware
+ * keeps SIFS/EIFS for the band. Not waited for: net80211 updates the slot
+ * from beacon processing.
+ */
+static void
+mwx_c3_set_timing(struct mwx_softc *sc)
+{
+	struct ieee80211com *ic = &sc->sc_ic;
+	const struct ieee80211_channel *c = mwx_c3_cur_chan(sc);
+	mtk_wlan_c3_ifs_params p;
+	uint16_t slot = 9;
+
+	if (c == NULL || c == IEEE80211_CHAN_ANYC)
+		return;
+	mtk_wlan_c3_slot_time(mwx_c3_band(c),
+	    (ic->ic_flags & IEEE80211_F_SHSLOT) != 0, &slot);
+	memset(&p, 0, sizeof(p));
+	p.slot_valid = true;
+	p.slot_time = slot;
+	mwx_c3_mcu_cmd(sc, MTK_WLAN_C3_CID_BSS_INFO_UPDATE, 32, MWX_C3_NOWAIT,
+	    NULL, NULL, [&](uint8_t *buf, size_t cap, size_t *written) {
+		return mtk_wlan_c3_timing(sc->sc_vif.idx, &p, buf, cap, written);
+	});
+	if (ic->ic_join_diag.Active) {
+		auto &d = ic->ic_join_diag;
+		d.MacTimingBand = mwx_c3_band(c);
+		d.MacTimingSIFSUS = 0;
+		d.MacTimingSlotUS = slot;
+		d.MacTimingICR0 = 0;
+		d.MacTimingICR0Readback = 0;
+	}
+}
+
+/* mt7925_mcu_set_chctx for the BSS, then what mt7921_set_channel adds. */
+static int
+mwx_c3_set_channel(struct mwx_softc *sc)
+{
+	const struct ieee80211_channel *c = mwx_c3_cur_chan(sc);
+	mtk_wlan_c3_channel_params ch;
+	uint32_t status;
+	int rv;
+
+	if (sc->sc_ic.ic_opmode == IEEE80211_M_MONITOR)
+		return mwx_c3_config_sniffer(sc);
+	if (c == NULL || c == IEEE80211_CHAN_ANYC)
+		return EINVAL;
+	mwx_c3_channel_params(sc, c, sc->sc_bss_bw, sc->sc_bss_center, &ch);
+	rv = mwx_c3_mcu_cmd(sc, MTK_WLAN_C3_CID_BSS_INFO_UPDATE, 64, 0, &status,
+	    NULL, [&](uint8_t *buf, size_t cap, size_t *written) {
+		return mtk_wlan_c3_chctx(sc->sc_vif.idx, &ch, buf, cap, written);
+	});
+	if ((rv = mwx_c3_status(rv, status)) != 0)
+		return rv;
+	mwx_c3_set_timing(sc);
+	mwx_c3_reset_counters(sc);
+	return 0;
+}
+
+/* mt76_connac_mcu_uni_add_dev: DEV_INFO and BSS basic, in firmware order. */
+static int
+mwx_c3_add_dev(struct mwx_softc *sc, struct mwx_vif *mvif, struct mwx_node *mn,
+    int enable)
+{
+	const bool awdl = mvif == &sc->sc_awdl_vif;
+	const uint32_t epoch = sc->sc_awdl_epoch;
+	mtk_wlan_c3_dev_params p;
+	uint16_t order[2];
+	uint32_t status;
+	int i, rv = 0;
+
+	memset(&p, 0, sizeof(p));
+	p.bss_idx = mvif->idx;
+	p.omac_idx = mvif->omac_idx;
+	p.band_idx = mvif->band_idx;
+	p.wmm_idx = mvif->wmm_idx;
+	p.wlan_idx = mn->wcid;
+	memcpy(p.own_addr, awdl ? sc->sc_awdl_address : sc->sc_ic.ic_myaddr,
+	    ETHER_ADDR_LEN);
+	p.active = enable != 0;
+	mtk_wlan_c3_add_dev_order(p.active, order);
+	for (i = 0; i < 2; i++) {
+		rv = mwx_c3_mcu_cmd(sc, order[i], 64, 0, &status, NULL,
+		    [&](uint8_t *buf, size_t cap, size_t *written) {
+			return order[i] == MTK_WLAN_C3_CID_DEV_INFO_UPDATE ?
+			    mtk_wlan_c3_dev_info(&p, buf, cap, written) :
+			    mtk_wlan_c3_dev_bss_basic(&p, buf, cap, written);
+		});
+		/* Deactivating what the firmware already dropped. */
+		if (rv == 0 && !enable &&
+		    status == MTK_WLAN_C3_STATUS_WLAN_FAILURE)
+			status = 0;
+		rv = mwx_c3_status(rv, status);
+		MWX_DEV_LOG(sc, "add dev cid=0x%x bss=%u omac=%u band=%u active=%d rv=%d status=0x%x\n",
+		    order[i], p.bss_idx, p.omac_idx, p.band_idx, enable, rv, status);
+		if (i == 0 && enable && mvif == &sc->sc_vif) {
+			struct ieee80211com *ic = &sc->sc_ic;
+
+			memcpy(ic->ic_firmware_mac, p.own_addr, ETHER_ADDR_LEN);
+			ic->ic_firmware_mac_at = mtk_join_now();
+			ic->ic_firmware_mac_error = rv;
+			if (ic->ic_join_diag.Active) {
+				memcpy(ic->ic_join_diag.FirmwareMAC,
+				    ic->ic_firmware_mac, ETHER_ADDR_LEN);
+				ic->ic_join_diag.FirmwareMacAtUS =
+				    ic->ic_firmware_mac_at;
+				ic->ic_join_diag.FirmwareMacError = rv;
+			}
+		}
+		if (rv != 0)
+			return rv;
+		if (awdl && sc->sc_awdl_epoch != epoch)
+			return ECANCELED;
+	}
+	return 0;
+}
+
+/*
+ * mt7927_reconfig_band: MT7927 binds an interface to one DBDC band, so a
+ * join on the other band brings the interface down and up again there.
+ */
+static int
+mwx_c3_reconfig_band(struct mwx_softc *sc, const struct ieee80211_channel *c)
+{
+	uint8_t band_idx;
+	int rv;
+
+	if (sc->sc_hwtype != MWX_HW_MT7927 || c == NULL ||
+	    c == IEEE80211_CHAN_ANYC)
+		return 0;
+	band_idx = mwx_c3_band_idx(sc, c);
+	if (sc->sc_vif.band_idx == band_idx)
+		return 0;
+	rv = mwx_c3_add_dev(sc, &sc->sc_vif, &sc->sc_vif.vif_mn, 0);
+	MWX_DEV_LOG(sc, "MT7927 band %u -> %u down rv=%d\n",
+	    sc->sc_vif.band_idx, band_idx, rv);
+	sc->sc_vif.band_idx = band_idx;
+	return mwx_c3_add_dev(sc, &sc->sc_vif, &sc->sc_vif.vif_mn, 1);
+}
+
+static void
+mwx_c3_join_roc_abort(struct mwx_softc *sc)
+{
+	uint8_t token = sc->sc_c3_join_token;
+
+	if (!sc->sc_c3_join_roc)
+		return;
+	sc->sc_c3_join_roc = false;
+	sc->sc_c3_join_granted = false;
+	mwx_c3_mcu_cmd(sc, MTK_WLAN_C3_CID_ROC, MTK_WLAN_C3_ABORT_ROC_LEN,
+	    MWX_C3_NOWAIT, NULL, NULL,
+	    [&](uint8_t *buf, size_t cap, size_t *written) {
+		return mtk_wlan_c3_abort_roc(sc->sc_vif.idx, token,
+		    MTK_WLAN_C3_DBDC_AUTO, buf, cap, written);
+	});
+}
+
+/*
+ * The JOIN ROC mt7925_mgd_prepare_tx takes before authentication and
+ * association: Connac3 has no channel switch command, so this grant is
+ * what tunes the radio to the AP. Linux carries on without a grant; so do
+ * we, after a bounded wait.
+ */
+static int
+mwx_c3_join_roc(struct mwx_softc *sc)
+{
+	struct ieee80211_node *ni = sc->sc_ic.ic_bss;
+	mtk_wlan_c3_roc_params p;
+	unsigned i;
+	int rv;
+
+	if (ni == NULL || ni->ni_chan == NULL || ni->ni_chan == IEEE80211_CHAN_ANYC)
+		return EINVAL;
+	mwx_c3_join_roc_abort(sc);
+	if (++sc->sc_c3_join_token == 0)
+		sc->sc_c3_join_token = 1;
+	memset(&p, 0, sizeof(p));
+	p.bss_idx = sc->sc_vif.idx;
+	p.token_id = sc->sc_c3_join_token;
+	p.band = mwx_c3_band(ni->ni_chan);
+	p.control_channel = p.center_channel = ieee80211_chan2ieee(&sc->sc_ic,
+	    ni->ni_chan);
+	p.width = MTK_WLAN_C3_WIDTH_20;
+	p.req_type = MTK_WLAN_C3_ROC_REQ_JOIN;
+	p.dbdc_band = MTK_WLAN_C3_DBDC_AUTO;
+	p.max_interval_ms = MWX_C3_JOIN_ROC_MS;
+	sc->sc_c3_join_granted = false;
+	sc->sc_c3_join_roc = true;
+	/* The ACK is consumed with the AWDL ROC results; only the grant
+	 * event matters here. */
+	rv = mwx_c3_mcu_cmd(sc, MTK_WLAN_C3_CID_ROC, MTK_WLAN_C3_SET_ROC_LEN,
+	    MWX_C3_NOWAIT, NULL, NULL,
+	    [&](uint8_t *buf, size_t cap, size_t *written) {
+		return mtk_wlan_c3_set_roc(&p, buf, cap, written);
+	});
+	if (rv != 0) {
+		sc->sc_c3_join_roc = false;
+		return rv;
+	}
+	for (i = 0; i < MWX_C3_JOIN_ROC_WAIT_MS / 10 && !sc->sc_c3_join_granted &&
+	    !sc->sc_resetting && !sc->sc_detaching; i++)
+		tsleep_nsec((void *)&sc->sc_c3_join_granted, 0, "mwxjoin",
+		    MSEC_TO_NSEC(10));
+	if (!sc->sc_c3_join_granted) {
+		sc->sc_c3_join_timeouts++;
+		MWX_DEV_LOG(sc, "JOIN ROC token=%u channel=%u: no grant\n",
+		    p.token_id, p.control_channel);
+		mwx_c3_join_roc_abort(sc);
+		return ETIMEDOUT;
+	}
+	return 0;
+}
+
+/* mt7925_mcu_roc_handle_grant for the station: the link moves to the
+ * granted DBDC band (mt7925_mcu_roc_iter). */
+static void
+mwx_c3_join_grant(struct mwx_softc *sc, const mtk_wlan_c3_roc_grant *g)
+{
+	if (!sc->sc_c3_join_roc || g->token_id != sc->sc_c3_join_token)
+		return;
+	if (g->status != 0)
+		MWX_DEV_LOG(sc, "JOIN ROC grant token=%u status=%u\n", g->token_id,
+		    g->status);
+	sc->sc_vif.band_idx = g->dbdc_band;
+	sc->sc_c3_join_grants++;
+	sc->sc_c3_join_granted = true;
+	wakeup((void *)&sc->sc_c3_join_granted);
+}
+
+/* Before authentication: the previous station, MT7927's band, the JOIN
+ * ROC. A grant that never comes is logged and the join goes on. */
+static int
+mwx_c3_join_prepare(struct mwx_softc *sc)
+{
+	struct ieee80211com *ic = &sc->sc_ic;
+	int rv;
+
+	if (sc->sc_sta_wcid != 0 &&
+	    sc->sc_sta_wcid != ((struct mwx_node *)ic->ic_bss)->wcid)
+		mt7921_mac_sta_remove(sc);
+	if ((rv = mwx_c3_reconfig_band(sc, ic->ic_bss->ni_chan)) != 0)
+		return rv;
+	rv = mwx_c3_join_roc(sc);
+	return rv == ETIMEDOUT ? 0 : rv;
+}
+
+/*
+ * mt7925_mcu_add_bss_info for the station link. Before association the
+ * PHY modes are what the AP advertised; connected adds the RLM channel at
+ * the negotiated width. bssid overrides the node's (removal after ic_bss
+ * moved on).
+ */
+static int
+mwx_c3_bss_info(struct mwx_softc *sc, int connected, const uint8_t *bssid)
+{
+	struct ieee80211com *ic = &sc->sc_ic;
+	struct ieee80211_node *ni = ic->ic_bss;
+	struct mwx_vif *mvif = &sc->sc_vif;
+	mtk_wlan_c3_bss_params p;
+	uint32_t status, params;
+	int is_2g, is_6g, ht, vht, he, rv;
+
+	if (ni == NULL || ni->ni_chan == NULL || ni->ni_chan == IEEE80211_CHAN_ANYC)
+		return EINVAL;
+	is_2g = IEEE80211_IS_CHAN_2GHZ(ni->ni_chan);
+	is_6g = IEEE80211_IS_CHAN_6GHZ(ni->ni_chan);
+	ht = (ni->ni_flags & IEEE80211_NODE_HT) != 0;
+	vht = !is_2g && (ni->ni_flags & IEEE80211_NODE_VHT) != 0;
+	he = (ht || is_6g) && (ic->ic_flags & IEEE80211_F_HEON) != 0 &&
+	    (ni->ni_flags & IEEE80211_NODE_HE) != 0;
+
+	memset(&p, 0, sizeof(p));
+	p.bss_idx = mvif->idx;
+	p.omac_idx = mvif->omac_idx;
+	p.band_idx = mvif->band_idx;
+	p.wmm_idx = mvif->wmm_idx;
+	memcpy(p.bssid, bssid != NULL ? bssid : ni->ni_bssid, ETHER_ADDR_LEN);
+	memcpy(p.own_addr, ic->ic_myaddr, ETHER_ADDR_LEN);
+	p.bmc_wlan_idx = mvif->vif_mn.wcid;
+	p.sta_wlan_idx = ((struct mwx_node *)ni)->wcid;
+	p.beacon_interval = ni->ni_intval;
+	p.dtim_period = ni->ni_dtimperiod;
+	p.connected = connected != 0;
+	mwx_c3_channel_params(sc, ni->ni_chan,
+	    connected ? sc->sc_bss_bw : CMD_CBW_20MHZ, sc->sc_bss_center,
+	    &p.channel);
+	p.ht = ht;
+	p.vht = vht;
+	p.he = he;
+	p.he_6ghz = he && is_6g && ni->ni_he_6ghz_capa != 0;
+	p.qos = connected && (ni->ni_flags & IEEE80211_NODE_QOS) != 0;
+	p.cipher = sc->sc_c3_cipher;
+	p.bmc_rate_idx = MWX_C3_BASIC_RATES_TBL + (is_2g ? 0 : 4);
+	mtk_wlan_c3_slot_time(mwx_c3_band(ni->ni_chan),
+	    (ic->ic_flags & IEEE80211_F_SHSLOT) != 0, &p.slot_time);
+	if (he) {
+		params = ni->ni_he_oper_params;
+		p.he_pe_duration =
+		    params & IEEE80211_HE_OPERATION_DFLT_PE_DURATION_MASK;
+		p.he_rts_thres = (params &
+		    IEEE80211_HE_OPERATION_RTS_THRESHOLD_MASK) >>
+		    IEEE80211_HE_OPERATION_RTS_THRESHOLD_OFFSET;
+		p.he_max_nss_mcs[0] = le16toh(ic->ic_he_mcs_nss_supp.tx_mcs_80);
+		p.he_max_nss_mcs[1] = le16toh(ic->ic_he_mcs_nss_supp.tx_mcs_160);
+		p.he_max_nss_mcs[2] = le16toh(ic->ic_he_mcs_nss_supp.tx_mcs_80p80);
+		if ((params & IEEE80211_HE_OPERATION_BSS_COLOR_DISABLED) == 0) {
+			p.bss_color_enabled = true;
+			p.bss_color = (params &
+			    IEEE80211_HE_OPERATION_BSS_COLOR_MASK) >>
+			    IEEE80211_HE_OPERATION_BSS_COLOR_OFFSET;
+		}
+	}
+	rv = mwx_c3_mcu_cmd(sc, MTK_WLAN_C3_CID_BSS_INFO_UPDATE,
+	    MTK_WLAN_C3_BSS_INFO_MAX, 0, &status, NULL,
+	    [&](uint8_t *buf, size_t cap, size_t *written) {
+		return mtk_wlan_c3_bss_info(&p, buf, cap, written);
+	});
+	/* mt76_connac_mcu_bss_deact_err */
+	if (rv == 0 && !connected && status == MTK_WLAN_C3_STATUS_WLAN_FAILURE)
+		status = 0;
+	MWX_DEV_LOG(sc, "BSS info connected=%d band_idx=%u ch=%u/%u bw=%u he=%d cipher=%u rv=%d status=0x%x\n",
+	    connected, p.band_idx, p.channel.control_channel,
+	    p.channel.center_channel, p.channel.width, he, p.cipher, rv, status);
+	return mwx_c3_status(rv, status);
+}
+
+/*
+ * mt7925_mcu_sta_update for the AP. NONE at authentication carries no
+ * HT/VHT/HE, as the Connac2 path; ASSOC carries what was negotiated.
+ * RX header translation stays off: the RX path drops translated frames.
+ */
+static int
+mwx_c3_sta_rec(struct mwx_softc *sc, struct ieee80211_node *ni, uint8_t state)
+{
+	struct ieee80211com *ic = &sc->sc_ic;
+	struct mwx_node *mn = (struct mwx_node *)ni;
+	mtk_wlan_c3_sta_rec_params *p;
+	const uint8_t *mac, *phy;
+	uint32_t status;
+	int is_2g, is_6g, assoc, ht, vht, he, i, idx, rv;
+
+	if (ni->ni_chan == NULL || ni->ni_chan == IEEE80211_CHAN_ANYC)
+		return EINVAL;
+	if ((p = (mtk_wlan_c3_sta_rec_params *)malloc(sizeof(*p), M_DEVBUF,
+	    M_NOWAIT | M_ZERO)) == NULL)
+		return ENOMEM;
+	is_2g = IEEE80211_IS_CHAN_2GHZ(ni->ni_chan);
+	is_6g = IEEE80211_IS_CHAN_6GHZ(ni->ni_chan);
+	assoc = state == MTK_WLAN_C3_STA_INFO_STATE_ASSOC;
+	ht = assoc && (ni->ni_flags & IEEE80211_NODE_HT) != 0;
+	vht = ht && !is_2g && (ni->ni_flags & IEEE80211_NODE_VHT) != 0;
+	he = assoc && (ht || is_6g) && (ic->ic_flags & IEEE80211_F_HEON) != 0 &&
+	    (ni->ni_flags & IEEE80211_NODE_HE) != 0;
+
+	p->bss_idx = sc->sc_vif.idx;
+	p->wlan_idx = mn->wcid;
+	p->muar_idx = sc->sc_vif.omac_idx;
+	p->state = state;
+	p->aid = IEEE80211_AID(ni->ni_associd);
+	memcpy(p->peer_addr, ni->ni_macaddr, ETHER_ADDR_LEN);
+	p->qos = (ni->ni_flags & IEEE80211_NODE_QOS) != 0;
+	p->band = mwx_c3_band(ni->ni_chan);
+	for (i = 0; i < ni->ni_rates.rs_nrates; i++) {
+		uint8_t r = ni->ni_rates.rs_rates[i];
+
+		if ((idx = mwx_legacy_rate_idx(is_2g, r & IEEE80211_RATE_VAL)) < 0)
+			continue;
+		p->supp_rates |= 1U << idx;
+		if (r & IEEE80211_RATE_BASIC)
+			p->basic_rates |= 1U << idx;
+	}
+	if (p->basic_rates == 0)
+		p->basic_rates = is_2g ? 0x000f : 0x0015;
+	if (ht) {
+		uint16_t cap = ni->ni_htcaps;
+
+		if (sc->sc_bss_bw == CMD_CBW_20MHZ)
+			cap &= ~(IEEE80211_HTCAP_CBW20_40 | IEEE80211_HTCAP_SGI40);
+		cap &= ~((IEEE80211_HTCAP_SGI20 | IEEE80211_HTCAP_SGI40) &
+		    ~ic->ic_htcaps);
+		p->ht = true;
+		p->ht_cap = cap;
+		p->ht_ampdu_factor = ni->ni_ampdu_param & IEEE80211_AMPDU_PARAM_LE;
+		p->ht_ampdu_density = (ni->ni_ampdu_param &
+		    IEEE80211_AMPDU_PARAM_SS) >> 2;
+		for (i = 0; i < HT_MCS_MASK_NUM && i < 10; i++)
+			p->ht_rx_mcs[i] = ni->ni_rxmcs[i] & ic->ic_sup_mcs[i];
+	}
+	if (vht) {
+		p->vht = true;
+		p->vht_cap = ni->ni_vhtcaps;
+		p->vht_rx_mcs_map = mwx_vht_mcs_map(
+		    le16toh(ni->ni_vht_mcsinfo.rx_mcs_map), ic->ic_vht_tx_mcs_map);
+		p->vht_tx_mcs_map = mwx_vht_mcs_map(
+		    le16toh(ni->ni_vht_mcsinfo.tx_mcs_map), ic->ic_vht_rx_mcs_map);
+	}
+	if (he) {
+		mac = ni->ni_he_cap_elem.mac_cap_info;
+		phy = ni->ni_he_cap_elem.phy_cap_info;
+		p->he = true;
+		memcpy(p->he_mac_cap, mac, sizeof(p->he_mac_cap));
+		memcpy(p->he_phy_cap, phy, sizeof(p->he_phy_cap));
+		/* What the AP receives, limited to what we send; no 160 MHz. */
+		p->he_rx_mcs_80 = ieee80211_he_mcs_intersection(
+		    le16toh(ni->ni_he_mcs_nss_supp.rx_mcs_80),
+		    le16toh(ic->ic_he_mcs_nss_supp.tx_mcs_80));
+		p->he_rx_mcs_160 = 0xffff;
+		p->he_rx_mcs_80p80 = 0xffff;
+		p->he_6ghz_capa = ni->ni_he_6ghz_capa;
+	}
+	switch (assoc ? sc->sc_bss_bw : CMD_CBW_20MHZ) {
+	case CMD_CBW_40MHZ:
+		p->bandwidth = MTK_WLAN_C3_RX_BW_40;
+		break;
+	case CMD_CBW_80MHZ:
+		p->bandwidth = MTK_WLAN_C3_RX_BW_80;
+		break;
+	case CMD_CBW_160MHZ:
+	case CMD_CBW_8080MHZ:
+		p->bandwidth = MTK_WLAN_C3_RX_BW_160;
+		break;
+	default:
+		p->bandwidth = MTK_WLAN_C3_RX_BW_20;
+		break;
+	}
+	p->rx_nss = MAX(1, MIN(ni->ni_rx_nss, MAX(1, sc->sc_capa.num_streams)));
+	p->to_ds = true;
+	p->rx_hdr_trans = false;
+
+	rv = mwx_c3_mcu_cmd(sc, MTK_WLAN_C3_CID_STA_REC_UPDATE,
+	    MWX_C3_STA_REC_MAX, 0, &status, NULL,
+	    [&](uint8_t *buf, size_t cap, size_t *written) {
+		return mtk_wlan_c3_sta_rec_update(p, buf, cap, written);
+	});
+	MWX_DEV_LOG(sc, "STA_REC wcid=%u state=%u aid=%u ht=%d vht=%d he=%d bw=%u nss=%u rv=%d status=0x%x\n",
+	    p->wlan_idx, state, p->aid, ht, vht, he, p->bandwidth, p->rx_nss, rv,
+	    status);
+	free(p, M_DEVBUF, sizeof(*p));
+	return mwx_c3_status(rv, status);
+}
+
+/* mt7925_mac_link_sta_add for the AP: BSS info first, then the record. */
+static int
+mwx_c3_sta_add(struct mwx_softc *sc, struct ieee80211_node *ni)
+{
+	int rv;
+
+	mwx_mac_wtbl_update(sc, ((struct mwx_node *)ni)->wcid);
+	if ((rv = mwx_c3_bss_info(sc, 0, NULL)) != 0)
+		return rv;
+	return mwx_c3_sta_rec(sc, ni, MTK_WLAN_C3_STA_INFO_STATE_NONE);
+}
+
+/* mt7925_mcu_set_beacon_filter */
+static int
+mwx_c3_set_beacon_filter(struct mwx_softc *sc, int enable)
+{
+	struct ieee80211_node *ni = sc->sc_ic.ic_bss;
+	uint32_t status;
+	int rv;
+
+	if (enable) {
+		if (ni == NULL)
+			return EINVAL;
+		rv = mwx_c3_mcu_cmd(sc, MTK_WLAN_C3_CID_BSS_INFO_UPDATE, 32, 0,
+		    &status, NULL, [&](uint8_t *buf, size_t cap, size_t *written) {
+			return mtk_wlan_c3_bss_bcnft(sc->sc_vif.idx, ni->ni_intval,
+			    ni->ni_dtimperiod, buf, cap, written);
+		});
+		if ((rv = mwx_c3_status(rv, status)) != 0)
+			return rv;
+		rv = mwx_c3_set_rxfilter(sc, 0, MTK_WLAN_C3_BIT_OP_SET,
+		    MTK_WLAN_C3_RFCR_DROP_OTHER_BEACON);
+		sc->sc_c3_bcn_filter = rv == 0;
+		return rv;
+	}
+	rv = mwx_c3_mcu_cmd(sc, MTK_WLAN_C3_CID_BSS_INFO_UPDATE, 32, 0, &status,
+	    NULL, [&](uint8_t *buf, size_t cap, size_t *written) {
+		return mtk_wlan_c3_bss_pm_disable(sc->sc_vif.idx, buf, cap, written);
+	});
+	if ((rv = mwx_c3_status(rv, status)) != 0)
+		return rv;
+	sc->sc_c3_bcn_filter = false;
+	return mwx_c3_set_rxfilter(sc, 0, MTK_WLAN_C3_BIT_OP_CLR,
+	    MTK_WLAN_C3_RFCR_DROP_OTHER_BEACON);
+}
+
+/*
+ * mt7925_mac_link_sta_remove for the AP added at authentication. ic_bss
+ * may already describe the next BSS, so the saved address is the BSSID.
+ */
+static int
+mwx_c3_sta_remove(struct mwx_softc *sc)
+{
+	mtk_wlan_c3_sta_remove_params p;
+	uint16_t wcid = sc->sc_sta_wcid;
+	uint32_t status;
+	int rv;
+
+	if (wcid == 0)
+		return 0;
+	sc->sc_sta_wcid = 0;
+	if (sc->sc_c3_bcn_filter)
+		mwx_c3_set_beacon_filter(sc, 0);
+	mwx_c3_bss_info(sc, 0, sc->sc_sta_addr);
+	memset(&p, 0, sizeof(p));
+	p.bss_idx = sc->sc_vif.idx;
+	p.wlan_idx = wcid;
+	p.muar_idx = sc->sc_vif.omac_idx;
+	rv = mwx_c3_mcu_cmd(sc, MTK_WLAN_C3_CID_STA_REC_UPDATE, 64, 0, &status,
+	    NULL, [&](uint8_t *buf, size_t cap, size_t *written) {
+		return mtk_wlan_c3_sta_rec_remove(&p, buf, cap, written);
+	});
+	mwx_mac_wtbl_update(sc, wcid);
+	sc->sc_c3_cipher = MTK_WLAN_C3_CIPHER_NONE;
+	MWX_DEV_LOG(sc, "sta remove wcid=%u rv=%d status=0x%x\n", wcid, rv, status);
+	return mwx_c3_status(rv, status);
+}
+
+/*
+ * Associated (mt7925_mac_link_sta_assoc): BSS info connected, with the RLM
+ * channel at the negotiated width. A refused wide channel falls back to
+ * 20 MHz, as the Connac2 channel switch does.
+ */
+static int
+mwx_c3_set_associated_bss(struct mwx_softc *sc, int associated)
+{
+	struct ieee80211com *ic = &sc->sc_ic;
+	int rv;
+
+	if (ic->ic_opmode != IEEE80211_M_STA)
+		return 0;
+	rv = mwx_c3_bss_info(sc, associated, NULL);
+	if (ic->ic_join_diag.Active && associated) {
+		ic->ic_join_diag.RunBw = sc->sc_bss_bw;
+		ic->ic_join_diag.RunCenter = sc->sc_bss_center;
+		ic->ic_join_diag.RunSwitchError = (uint32_t)rv;
+	}
+	if (rv != 0 && associated && sc->sc_bss_bw != CMD_CBW_20MHZ) {
+		sc->sc_bss_bw = CMD_CBW_20MHZ;
+		sc->sc_bss_center = 0;
+		rv = mwx_c3_bss_info(sc, associated, NULL);
+	}
+	return rv;
+}
+
+/* The AP as associated, then the beacon filter (BSS_CHANGED_ASSOC). */
+static int
+mwx_c3_set_associated_peer(struct mwx_softc *sc)
+{
+	struct ieee80211_node *ni = sc->sc_ic.ic_bss;
+	int rv;
+
+	if (ni == NULL || IEEE80211_AID(ni->ni_associd) == 0)
+		return EINVAL;
+	mwx_mac_wtbl_update(sc, ((struct mwx_node *)ni)->wcid);
+	if ((rv = mwx_c3_sta_rec(sc, ni, MTK_WLAN_C3_STA_INFO_STATE_ASSOC)) != 0)
+		return rv;
+	rv = mwx_c3_set_beacon_filter(sc, 1);
+	if (rv != 0)
+		MWX_DEV_LOG(sc, "beacon filter enable failed error=%d\n", rv);
+	return 0;
+}
+
+/* mt7925_mcu_set_tx: EDCA of the interface's WMM set. */
+static int
+mwx_c3_set_tx(struct mwx_softc *sc, struct mwx_vif *mvif)
+{
+	struct ieee80211com *ic = &sc->sc_ic;
+	int awdlEdcaArg = 1;
+	if (mvif == &sc->sc_awdl_vif)
+		PE_parse_boot_argn("amtk_awdl_edca", &awdlEdcaArg, sizeof(awdlEdcaArg));
+	const bool awdlEdca = (mvif == &sc->sc_awdl_vif) && awdlEdcaArg > 0;
+	const bool qos = mvif->idx == sc->sc_vif.idx &&
+	    (ic->ic_flags & IEEE80211_F_QOS) && ic->ic_bss &&
+	    (ic->ic_bss->ni_flags & IEEE80211_NODE_QOS);
+	mtk_wlan_c3_edca_params p;
+	uint8_t ac, q;
+
+	memset(&p, 0, sizeof(p));
+	p.bss_idx = mvif->idx;
+	for (ac = 0; ac < IEEE80211_NUM_ACS; ac++) {
+		const struct ieee80211_edca_ac_params *e = &ic->ic_edca_ac[ac];
+		mtk_wlan_c3_edca_ac *a;
+
+		if (mtk_wlan_c3_edca_queue(ac, &q) != 0)
+			return EINVAL;
+		a = &p.ac[q];
+		if (awdlEdca) {
+			/* The AWDL WMM set, as on Connac2. */
+			a->aifs = 2;
+			a->txop = 94;
+			a->cw_min = 3;
+			a->cw_max = 7;
+		} else if (qos) {
+			a->aifs = e->ac_aifsn;
+			a->txop = e->ac_txoplimit;
+			a->cw_min = (1u << MIN(e->ac_ecwmin, 15)) - 1;
+			a->cw_max = (1u << MIN(e->ac_ecwmax, 15)) - 1;
+		} else {
+			a->aifs = 2;
+		}
+	}
+	return mwx_c3_mcu_cmd(sc, MTK_WLAN_C3_CID_EDCA_UPDATE, 64, 0, NULL, NULL,
+	    [&](uint8_t *buf, size_t cap, size_t *written) {
+		return mtk_wlan_c3_edca(&p, buf, cap, written);
+	});
+}
+
+/*
+ * mt7925_mcu_hw_scan from the Connac2 request the shared code built: same
+ * SSIDs, channels, dwell and timeout. Not waited for, as on Connac2.
+ */
+static int
+mwx_c3_hw_scan_send(struct mwx_softc *sc, struct mbuf *m)
+{
+	const struct mt76_connac_hw_scan_req *req =
+	    mtod(m, const struct mt76_connac_hw_scan_req *);
+	mtk_wlan_c3_scan_params *p;
+	unsigned i, n;
+	int rv;
+
+	if ((p = (mtk_wlan_c3_scan_params *)malloc(sizeof(*p), M_DEVBUF,
+	    M_NOWAIT | M_ZERO)) == NULL) {
+		m_freem(m);
+		return ENOMEM;
+	}
+	p->seq_num = req->seq_num & 0x7f;
+	p->bss_idx = req->bss_idx;
+	n = MIN(req->ssids_num, 4);
+	for (i = 0; i < n + req->ext_ssids_num &&
+	    p->n_ssids < MTK_WLAN_C3_SCAN_MAX_SSIDS; i++) {
+		const auto *s = i < n ? &req->ssids[i] : &req->ext_ssids[i - n];
+		uint32_t len = le32toh(s->ssid_len);
+
+		if (len == 0 || len > sizeof(p->ssids[0].ssid))
+			continue;
+		p->ssids[p->n_ssids].len = len;
+		memcpy(p->ssids[p->n_ssids].ssid, s->ssid, len);
+		p->n_ssids++;
+	}
+	/* A wildcard probe as well, as ssid_type_ext 0 asks for. */
+	if (p->n_ssids && req->ssid_type_ext == 0 &&
+	    p->n_ssids < MTK_WLAN_C3_SCAN_MAX_SSIDS)
+		p->n_ssids++;
+	n = req->channels_num + req->ext_channels_num;
+	for (i = 0; i < n && i < MTK_WLAN_C3_SCAN_MAX_CHANNELS; i++) {
+		const auto *c = i < 32 ? &req->channels[i] :
+		    &req->ext_channels[i - 32];
+
+		p->channels[i].band = c->band == 1 ? MTK_WLAN_C3_BAND_2GHZ :
+		    c->band == 3 ? MTK_WLAN_C3_BAND_6GHZ : MTK_WLAN_C3_BAND_5GHZ;
+		p->channels[i].channel = c->channel_num;
+	}
+	p->n_channels = i;
+	p->all_channels_type = MTK_WLAN_C3_CHANNEL_TYPE_FULL;
+	memset(p->bssid, 0xff, sizeof(p->bssid));
+	p->min_dwell_ms = le16toh(req->channel_min_dwell_time);
+	p->dwell_ms = le16toh(req->channel_dwell_time);
+	p->timeout_ms = le16toh(req->timeout_value);
+	m_freem(m);
+
+	rv = mwx_c3_mcu_cmd(sc, MTK_WLAN_C3_CID_SCAN_REQ,
+	    MTK_WLAN_C3_HW_SCAN_MAX_LEN, MWX_C3_NOWAIT, NULL, NULL,
+	    [&](uint8_t *buf, size_t cap, size_t *written) {
+		return mtk_wlan_c3_hw_scan(p, NULL, buf, cap, written);
+	});
+	free(p, M_DEVBUF, sizeof(*p));
+	return rv;
+}
+
+/* mt7925_mcu_cancel_hw_scan; no SCAN_DONE follows. */
+static int
+mwx_c3_hw_scan_cancel(struct mwx_softc *sc)
+{
+	int rv = 0;
+
+	if (sc->sc_flags & (MWX_FLAG_SCANNING | MWX_FLAG_BGSCAN))
+		rv = mwx_c3_mcu_cmd(sc, MTK_WLAN_C3_CID_SCAN_REQ, 32,
+		    MWX_C3_NOWAIT, NULL, NULL,
+		    [&](uint8_t *buf, size_t cap, size_t *written) {
+			return mtk_wlan_c3_cancel_hw_scan(sc->sc_scan_seq_num,
+			    sc->sc_vif.idx, buf, cap, written);
+		});
+	if (rv == 0) {
+		sc->sc_flags &= ~(MWX_FLAG_SCANNING | MWX_FLAG_BGSCAN);
+		sc->sc_ic.ic_wcl_scan_inflight = false;
+	}
+	return rv;
+}
+
+/*
+ * SCAN_DONE (mt7925_scan_work): the same completion as
+ * mt7921_mcu_scan_event. The event has no sequence number or per-channel
+ * counts, so neither the stale-event check nor deaf-RX detection apply.
+ */
+static void
+mwx_c3_scan_done(struct mwx_softc *sc, const mtk_wlan_c3_scan_done *ev)
+{
+	struct ieee80211com *ic = &sc->sc_ic;
+
+	if (ev->has_country)
+		MWX_DEV_LOG(sc, "scan country %c%c channels=%u\n",
+		    ev->country[0], ev->country[1], ev->country_channels);
+	/* TODO(connac3): regulatory update from the scan's country
+	 * (mt7925_regd_change) and scheduled-scan results. */
+	if (!ev->done || sc->sc_awdl_scan_suspended ||
+	    !(sc->sc_flags & MWX_FLAG_SCANNING))
+		return;
+	if (ic->ic_join_diag.Active)
+		ic->ic_join_diag.ScanDoneAtUS = mtk_join_now();
+	sc->sc_scan_done_count++;
+	timeout_del(&sc->sc_scan_to);
+	sc->sc_scan_last_ieee80211_nodes = mwx_count_nodes(ic);
+	MWX_DEV_LOG(sc, "scan done #%u seq=%u nodes_before=%d rx_norm=%u\n",
+	    sc->sc_scan_done_count, sc->sc_scan_seq_num,
+	    sc->sc_scan_last_ieee80211_nodes, sc->sc_rx_pkt_normal);
+	sc->sc_flags &= ~(MWX_FLAG_SCANNING | MWX_FLAG_BGSCAN);
+	ic->ic_wcl_scan_inflight = false;
+	if (sc->sc_scan_chunk_next) {
+		sc->sc_scan_chunk_armed_gen = sc->sc_scan_chunk_gen;
+		timeout_add_msec(&sc->sc_scan_chunk_to, mwx_scan_chunk_gap_ms());
+		return;
+	}
+	task_add(sc->sc_nswq, &sc->sc_scan_task);
+}
+
+/* Connection loss (mt7925_mcu_connection_loss_event): probe the AP, as
+ * mt7921_mcu_beacon_loss_event does. */
+static void
+mwx_c3_beacon_loss(struct mwx_softc *sc, const mtk_wlan_c3_beacon_loss *ev)
+{
+	struct ieee80211com *ic = &sc->sc_ic;
+
+	sc->sc_c3_beacon_loss++;
+	MWX_DEV_LOG(sc, "beacon loss bss_idx=%u reason=%u state=%d mgt_timer=%d bgscan=%d reset=%d\n",
+	    ev->bss_idx, ev->has_reason ? ev->reason : 0, ic->ic_state,
+	    ic->ic_mgt_timer, (ic->ic_flags & IEEE80211_F_BGSCAN) != 0,
+	    sc->sc_resetting);
+	if (ev->bss_idx != sc->sc_vif.idx || sc->sc_resetting ||
+	    ic->ic_opmode != IEEE80211_M_STA || ic->ic_state != IEEE80211_S_RUN ||
+	    (ic->ic_flags & IEEE80211_F_BGSCAN) || ic->ic_mgt_timer != 0)
+		return;
+	IEEE80211_SEND_MGMT(ic, ic->ic_bss, IEEE80211_FC0_SUBTYPE_PROBE_REQ, 0);
+}
+
+static uint8_t
+mwx_c3_cipher(const struct ieee80211_key *k)
+{
+	switch (k->k_cipher) {
+	case IEEE80211_CIPHER_CCMP:
+		return MTK_WLAN_C3_CIPHER_AES_CCMP;
+	case IEEE80211_CIPHER_TKIP:
+		return MTK_WLAN_C3_CIPHER_TKIP;
+	case IEEE80211_CIPHER_BIP:
+		return MTK_WLAN_C3_CIPHER_BIP_CMAC_128;
+	default:
+		return MTK_WLAN_C3_CIPHER_NONE;
+	}
+}
+
+static int
+mwx_c3_key_cmd(struct mwx_softc *sc, mtk_wlan_c3_key_params *p, int flags)
+{
+	uint32_t status = UINT32_MAX;
+	int rv;
+
+	rv = mwx_c3_mcu_cmd(sc, MTK_WLAN_C3_CID_STA_REC_UPDATE, 128, flags,
+	    &status, NULL, [&](uint8_t *buf, size_t cap, size_t *written) {
+		return mtk_wlan_c3_sta_rec_key(p, buf, cap, written);
+	});
+	mwx_c3_zero(p, sizeof(*p));
+	if (flags & MWX_C3_NOWAIT)
+		return rv;
+	if (sc->sc_ic.ic_join_diag.Active)
+		sc->sc_ic.ic_join_diag.KeyFirmwareStatus = status;
+	return mwx_c3_status(rv, status);
+}
+
+/*
+ * mt7925_mcu_add_key for the IGTK: one KEY_V3 TLV holding the last group
+ * CCMP key and the BIP key, on the group keys' entry. Without a group CCMP
+ * key the IGTK stays with net80211's software BIP.
+ */
+static int
+mwx_c3_bip_update(struct mwx_softc *sc, struct ieee80211_key *k)
+{
+	struct ieee80211com *ic = &sc->sc_ic;
+	struct ieee80211_key *gtk = NULL;
+	mtk_wlan_c3_key_params p;
+
+	if (sc->sc_gtk_kid >= 0 && sc->sc_gtk_kid <= 3)
+		gtk = &ic->ic_nw_keys[sc->sc_gtk_kid];
+	if (gtk == NULL || gtk->k_cipher != IEEE80211_CIPHER_CCMP ||
+	    !(gtk->k_flags & IEEE80211_KEY_GROUP) || gtk->k_len != 16 ||
+	    k->k_len != 16 || ic->ic_bss == NULL) {
+		MWX_DEV_LOG(sc, "IGTK id=%d kept in software: no group CCMP key\n",
+		    k->k_id);
+		if (ic->ic_join_diag.Active)
+			++ic->ic_join_diag.IGTKSoftware;
+		return 0;
+	}
+	memset(&p, 0, sizeof(p));
+	p.bss_idx = sc->sc_vif.idx;
+	p.wlan_idx = sc->sc_vif.vif_mn.wcid;
+	p.muar_idx = MTK_WLAN_C3_MUAR_IDX_OWN;
+	p.add = true;
+	memcpy(p.peer_addr, ic->ic_bss->ni_bssid, ETHER_ADDR_LEN);
+	p.cipher = MTK_WLAN_C3_CIPHER_BIP_CMAC_128;
+	p.key_idx = k->k_id;
+	p.key_len = 16;
+	memcpy(p.key, k->k_key, 16);
+	p.bip_ccmp_idx = gtk->k_id;
+	memcpy(p.bip_ccmp_key, gtk->k_key, 16);
+	MWX_DEV_LOG(sc, "IGTK id=%d add with GTK id=%d wcid=%u\n", k->k_id,
+	    gtk->k_id, sc->sc_vif.vif_mn.wcid);
+	return mwx_c3_key_cmd(sc, &p, 0);
+}
+
+/* mt7925_set_link_key / mt7925_mcu_add_key (SET_KEY) */
+static int
+mwx_c3_key_update(struct mwx_softc *sc, struct ieee80211_node *ni,
+    struct ieee80211_key *k)
+{
+	struct mwx_node *mn;
+	mtk_wlan_c3_key_params p;
+	const bool group = (k->k_flags & IEEE80211_KEY_GROUP) != 0;
+	uint8_t cipher;
+	int rv;
+
+	if (ni == NULL)
+		ni = sc->sc_ic.ic_bss;
+	if (ni == NULL)
+		return ENXIO;
+	mn = (struct mwx_node *)ni;
+	if (k->k_cipher == IEEE80211_CIPHER_BIP)
+		return mwx_c3_bip_update(sc, k);
+	/* TODO(connac3): WEP needs Linux's separate WEP station entry
+	 * (mvif->wep_sta); the KEY_V3 builder takes no WEP cipher. */
+	if ((cipher = mwx_c3_cipher(k)) == MTK_WLAN_C3_CIPHER_NONE ||
+	    k->k_len > sizeof(p.key))
+		return EOPNOTSUPP;
+	/* The first pairwise cipher goes to BSS_INFO before the key. */
+	if (!group && sc->sc_c3_cipher == MTK_WLAN_C3_CIPHER_NONE) {
+		sc->sc_c3_cipher = cipher;
+		if ((rv = mwx_c3_bss_info(sc, 1, NULL)) != 0)
+			MWX_DEV_LOG(sc, "BSS cipher update failed error=%d\n", rv);
+	}
+	memset(&p, 0, sizeof(p));
+	p.bss_idx = sc->sc_vif.idx;
+	p.add = true;
+	p.pairwise = !group;
+	if (group) {
+		p.wlan_idx = sc->sc_vif.vif_mn.wcid;
+		p.muar_idx = MTK_WLAN_C3_MUAR_IDX_OWN;
+		memcpy(p.peer_addr, ni->ni_bssid, ETHER_ADDR_LEN);
+		if (k->k_cipher == IEEE80211_CIPHER_CCMP)
+			sc->sc_gtk_kid = k->k_id;
+	} else {
+		p.wlan_idx = mn->wcid;
+		p.muar_idx = sc->sc_vif.omac_idx;
+		memcpy(p.peer_addr, ni->ni_macaddr, ETHER_ADDR_LEN);
+	}
+	p.cipher = cipher;
+	p.key_idx = k->k_id;
+	p.key_len = k->k_len;
+	memcpy(p.key, k->k_key, k->k_len);
+	MWX_DEV_LOG(sc, "key add request id=%d flags=0x%x cipher=%u len=%d wcid=%u muar=%u\n",
+	    k->k_id, k->k_flags, cipher, k->k_len, p.wlan_idx, p.muar_idx);
+	if ((rv = mwx_c3_key_cmd(sc, &p, 0)) != 0)
+		return rv;
+	mn->flags |= group ? MWX_NODE_FLAG_HAVE_GROUP_KEY :
+	    MWX_NODE_FLAG_HAVE_PAIRWISE_KEY;
+	return 0;
+}
+
+/* mt7925_mcu_add_key (DISABLE_KEY). The IGTK goes with the group key, as
+ * a delete on the group entry names no cipher. */
+static void
+mwx_c3_key_delete(struct mwx_softc *sc, struct ieee80211_node *ni,
+    struct ieee80211_key *k)
+{
+	struct mwx_node *mn;
+	mtk_wlan_c3_key_params p;
+	const bool group = (k->k_flags & IEEE80211_KEY_GROUP) != 0;
+
+	if (ni == NULL)
+		ni = sc->sc_ic.ic_bss;
+	if (ni == NULL || k->k_cipher == IEEE80211_CIPHER_BIP)
+		return;
+	mn = (struct mwx_node *)ni;
+	memset(&p, 0, sizeof(p));
+	p.bss_idx = sc->sc_vif.idx;
+	p.pairwise = !group;
+	p.key_idx = k->k_id;
+	if (group) {
+		p.wlan_idx = sc->sc_vif.vif_mn.wcid;
+		p.muar_idx = MTK_WLAN_C3_MUAR_IDX_OWN;
+		memcpy(p.peer_addr, ni->ni_bssid, ETHER_ADDR_LEN);
+		mn->flags &= ~MWX_NODE_FLAG_HAVE_GROUP_KEY;
+		if (k->k_id == sc->sc_gtk_kid)
+			sc->sc_gtk_kid = 0;
+	} else {
+		p.wlan_idx = mn->wcid;
+		p.muar_idx = sc->sc_vif.omac_idx;
+		memcpy(p.peer_addr, ni->ni_macaddr, ETHER_ADDR_LEN);
+		mn->flags &= ~(MWX_NODE_FLAG_HAVE_PAIRWISE_KEY |
+		    MWX_NODE_FLAG_KEY_FAILED);
+	}
+	mwx_c3_key_cmd(sc, &p, MWX_C3_NOWAIT);
+}
+
+/* mt7925_mcu_uni_rx_ba / mt7925_mcu_uni_tx_ba */
+static int
+mwx_c3_sta_ba(struct mwx_softc *sc, struct ieee80211_node *ni, uint8_t tid,
+    int enable, int tx)
+{
+	struct mwx_node *mn = (struct mwx_node *)ni;
+	mtk_wlan_c3_ba_params p;
+	uint32_t status = UINT32_MAX;
+	int rv;
+
+	memset(&p, 0, sizeof(p));
+	p.bss_idx = sc->sc_vif.idx;
+	p.wlan_idx = mn->wcid;
+	p.muar_idx = sc->sc_vif.omac_idx;
+	p.tid = tid;
+	p.tx = tx != 0;
+	p.enable = enable != 0;
+	if (enable) {
+		p.ssn = tx ? ni->ni_tx_ba[tid].ba_winstart :
+		    ni->ni_rx_ba[tid].ba_winstart;
+		p.winsize = tx ? ni->ni_tx_ba[tid].ba_winsize :
+		    ni->ni_rx_ba[tid].ba_winsize;
+	}
+	rv = mwx_c3_mcu_cmd(sc, MTK_WLAN_C3_CID_STA_REC_UPDATE, 64, 0, &status,
+	    NULL, [&](uint8_t *buf, size_t cap, size_t *written) {
+		return mtk_wlan_c3_sta_rec_ba(&p, buf, cap, written);
+	});
+	rv = mwx_c3_status(rv, status);
+	MWX_DEV_LOG(sc, "%s ba %s tid=%u ssn=%u winsize=%u rv=%d\n",
+	    tx ? "tx" : "rx", enable ? "start" : "stop", tid, p.ssn, p.winsize, rv);
+	return rv;
+}
+
+/*
+ * mt76_connac_mcu_set_hif_suspend: not acknowledged; the firmware reports
+ * the new state with a HIF_CTRL event, which Linux waits 3 s for.
+ */
+static int
+mwx_c3_set_hif_suspend(struct mwx_softc *sc, int suspend)
+{
+	const int want = suspend ? MWX_C3_HIF_SUSPENDED : MWX_C3_HIF_RESUMED;
+	unsigned i;
+	int rv;
+
+	sc->sc_c3_hif_state = MWX_C3_HIF_PENDING;
+	rv = mwx_c3_mcu_cmd(sc, MTK_WLAN_C3_CID_HIF_CTRL, 32, 0, NULL, NULL,
+	    [&](uint8_t *buf, size_t cap, size_t *written) {
+		return mtk_wlan_c3_hif_ctrl(MTK_WLAN_C3_HIF_PCIE, suspend != 0, buf,
+		    cap, written);
+	});
+	if (rv != 0)
+		return rv;
+	for (i = 0; i < MWX_C3_HIF_WAIT_MS / 10 && sc->sc_c3_hif_state != want &&
+	    !sc->sc_detaching; i++)
+		tsleep_nsec((void *)&sc->sc_c3_hif_state, 0, "mwxhif",
+		    MSEC_TO_NSEC(10));
+	return sc->sc_c3_hif_state == want ? 0 : EWOULDBLOCK;
+}
+
+/* The AWDL BSS's channel (mt7925_mcu_set_chctx at 20 MHz). */
+static int
+mwx_c3_awdl_set_channel(struct mwx_softc *sc, uint8_t chan)
+{
+	mtk_wlan_c3_channel_params ch;
+	uint8_t req[64];
+	size_t len = 0;
+
+	if (chan == 0 || chan > IEEE80211_CHAN_MAX)
+		return EINVAL;
+	mwx_c3_channel_params(sc, &sc->sc_ic.ic_channels[chan], CMD_CBW_20MHZ, 0,
+	    &ch);
+	if (mtk_wlan_c3_chctx(sc->sc_awdl_vif.idx, &ch, req, sizeof(req), &len))
+		return EINVAL;
+	return mwx_send_assoc_status(sc, MCU_UNI_CMD_BSS_INFO_UPDATE, req, len);
+}
+
+/* AWDL ROC acquire (mt7925_mcu_set_roc), with the wide-ROC choices of
+ * awdlReserve; the firmware picks the DBDC band, as for every Linux ROC. */
+static int
+mwx_c3_awdl_roc_request(struct mwx_softc *sc, uint8_t token, uint8_t channel,
+    uint8_t cbw, uint8_t center, uint32_t duration_ms,
+    uint8_t out[MTK_WLAN_C3_SET_ROC_LEN])
+{
+	mtk_wlan_c3_roc_params p;
+	size_t len = 0;
+
+	memset(&p, 0, sizeof(p));
+	p.bss_idx = sc->sc_awdl_vif.idx;
+	p.token_id = token;
+	p.band = channel <= 14 ? MTK_WLAN_C3_BAND_2GHZ : MTK_WLAN_C3_BAND_5GHZ;
+	p.control_channel = channel;
+	p.center_channel = cbw != CMD_CBW_20MHZ && center ? center : channel;
+	p.width = p.center_channel == channel ? MTK_WLAN_C3_WIDTH_20 :
+	    mwx_c3_width(cbw);
+	p.req_type = MTK_WLAN_C3_ROC_REQ_ROC;
+	p.dbdc_band = MTK_WLAN_C3_DBDC_AUTO;
+	p.max_interval_ms = duration_ms;
+	return mtk_wlan_c3_set_roc(&p, out, MTK_WLAN_C3_SET_ROC_LEN, &len);
+}
+
+/* AWDL filter state Connac2 saves from RFCR. Connac3 changes the filter
+ * only through BAND_CONFIG, whose FIF form resets the drop bits. */
+static int
+mwx_c3_awdl_set_filter(struct mwx_softc *sc, bool awdl)
+{
+	int rv;
+
+	if (awdl)
+		return mwx_c3_set_rxfilter(sc, MTK_WLAN_C3_FIF_ENABLE |
+		    MTK_WLAN_C3_FIF_OTHER_BSS, 0, 0);
+	rv = mwx_c3_set_rxfilter(sc, MTK_WLAN_C3_FIF_ENABLE, 0, 0);
+	if (rv == 0 && sc->sc_c3_bcn_filter)
+		rv = mwx_c3_set_rxfilter(sc, 0, MTK_WLAN_C3_BIT_OP_SET,
+		    MTK_WLAN_C3_RFCR_DROP_OTHER_BEACON);
+	return rv;
 }
 
 #undef free
@@ -10740,6 +12650,8 @@ mt7921_mcu_set_associated_peer(struct mwx_softc *sc)
 	uint32_t status = 0;
 	int wlen = 0, seq, rv;
 
+	if (mwx_is_connac3(sc))
+		return mwx_c3_set_associated_peer(sc);
 	if (!ni || IEEE80211_AID(ni->ni_associd) == 0)
 		return EINVAL;
 	m = mwx_alloc_sta_req_tlv(sizeof(struct sta_req_hdr));
@@ -10814,6 +12726,8 @@ mt7921_mcu_set_associated_bss(struct mwx_softc *sc, int associated)
 	} __packed channel = {};
 	int rv, is_2g, is_6g, ht, vht, he;
 
+	if (mwx_is_connac3(sc))
+		return mwx_c3_set_associated_bss(sc, associated);
 	if (ic->ic_opmode != IEEE80211_M_STA)
 		return 0;
 	if (ni == NULL || ni->ni_chan == NULL ||
@@ -11104,6 +13018,8 @@ mt7921_mcu_sta_rx_ba(struct mwx_softc *sc, struct ieee80211_node *ni,
 	uint16_t winsize = enable ? ba->ba_winsize : 0;
 	int rv;
 
+	if (mwx_is_connac3(sc))
+		return mwx_c3_sta_ba(sc, ni, tid, enable, 0);
 	m = mwx_alloc_sta_req_tlv(sizeof(struct sta_req_hdr));
 	if (m == NULL)
 		return ENOBUFS;
@@ -11176,6 +13092,8 @@ mt7921_mcu_sta_tx_ba(struct mwx_softc *sc, struct ieee80211_node *ni,
 	uint16_t ssn = enable ? ba->ba_winstart : 0;
 	int i, rv;
 
+	if (mwx_is_connac3(sc))
+		return mwx_c3_sta_ba(sc, ni, tid, enable, 1);
 	m = mwx_alloc_sta_req_tlv(sizeof(struct sta_req_hdr));
 	if (m == NULL)
 		return ENOBUFS;
@@ -11600,6 +13518,13 @@ void mwx_awdl_restore_filter(mwx_softc *sc)
 {
     if(!sc->sc_awdl_filter_active) return;
     const uint32_t epoch=sc->sc_awdl_epoch;
+    if(mwx_is_connac3(sc)) {
+        int filter=mwx_c3_awdl_set_filter(sc,false);
+        if(sc->sc_awdl_epoch!=epoch) return;
+        MWX_DEV_LOG(sc,"AWDL disable rx-filter result=%d\n",filter);
+        sc->sc_awdl_filter_active=false;
+        return;
+    }
     mwx_rmw(sc,MT_WF_RFCR(0),sc->sc_awdl_filter,mwx_awdl_filter_mask);
     // Return firmware to MT76's default FIF set, then reapply the drops
     // that were active before this AWDL context.
@@ -11677,7 +13602,8 @@ static int mwx_awdl_set_channel(mwx_softc *sc,uint8_t chan,uint32_t epoch)
     req.rlm.rx_streams=sc->sc_capa.antenna_mask;
     req.rlm.short_st=1;
     req.rlm.band=chan<=14 ? 0 : 1;
-    int rv=mwx_send_assoc_status(sc,MCU_UNI_CMD_BSS_INFO_UPDATE,&req,sizeof(req));
+    int rv=mwx_is_connac3(sc) ? mwx_c3_awdl_set_channel(sc,chan) :
+        mwx_send_assoc_status(sc,MCU_UNI_CMD_BSS_INFO_UPDATE,&req,sizeof(req));
     if (!mwx_awdl_current(sc,epoch)) return ECANCELED;
     if (!rv) {
         IOLockLock(sc->sc_awdl_lock);
@@ -12123,7 +14049,11 @@ static int mwx_awdl_abort(mwx_softc *sc)
     mtkawdl::put16(request+4,1); mtkawdl::put16(request+6,12);
     request[8]=sc->sc_awdl_vif.idx; request[9]=token;
     request[10]=0xff;
-    int rv=mwx_mcu_send_msg(sc,0x00020027,request,sizeof(request),NULL);
+    size_t written=sizeof(request);
+    if(mwx_is_connac3(sc) && mtk_wlan_c3_abort_roc(sc->sc_awdl_vif.idx,token,
+        MTK_WLAN_C3_DBDC_AUTO,request,sizeof(request),&written))
+        written=0;
+    int rv=written ? mwx_mcu_send_msg(sc,0x00020027,request,written,NULL) : EINVAL;
     uint64_t now=mwx_awdl_now();
     IOLockLock(sc->sc_awdl_lock);
     if(rv) ++sc->sc_awdl_roc_abort_failed;
@@ -12217,6 +14147,58 @@ static int mwx_awdl_remove_context(mwx_softc *sc,uint32_t epoch)
     return rv;
 }
 
+// The rest of awdlEnable on Connac3, after the device and BSS are up: no
+// broadcast station, and the RX filter through BAND_CONFIG only.
+// TODO(connac3): the broadcast entry needs Linux's peerless STA_REC (the
+// hdr_trans-only record of mt7925_mcu_sta_update with no link_sta).
+static IOReturn mwx_c3_awdl_enable_finish(mwx_softc *sc,uint32_t epoch,
+    const MtkMwx::AwdlSyncGuard *guard)
+{
+    IOService *ctrl=gMwxHal ? gMwxHal->mwxController() : NULL;
+    IOReturn check;
+    auto current=[&]() { return mwx_awdl_sync_status(sc,epoch,guard); };
+    if(ctrl) ctrl->setProperty("MTKAWDLFirmwareStage","tx-queues");
+    int rv=mt7921_mcu_set_tx(sc,&sc->sc_awdl_vif);
+    if(ctrl) ctrl->setProperty("MTKAWDLFirmwareTransportStatus",static_cast<uint64_t>(rv),32);
+    MWX_DEV_LOG(sc,"AWDL enable tx-queues result=%d\n",rv);
+    if((check=current())!=kIOReturnSuccess) return check;
+    if(rv) {
+        mwx_awdl_remove_context(sc,epoch);
+        return kIOReturnIOError;
+    }
+    sc->sc_awdl_filter=0;
+    sc->sc_awdl_filter_active=true;
+    int filter=mwx_c3_awdl_set_filter(sc,true);
+    if(ctrl) ctrl->setProperty("MTKAWDLRxFilterStatus",static_cast<uint64_t>(filter),32);
+    MWX_DEV_LOG(sc,"AWDL enable rx-filter result=%d\n",filter);
+    if((check=current())!=kIOReturnSuccess) return check;
+    IOLockLock(sc->sc_awdl_lock);
+    check=mwx_awdl_sync_status_locked(sc,epoch,guard,true);
+    if(check!=kIOReturnSuccess) { IOLockUnlock(sc->sc_awdl_lock); return check; }
+    for(unsigned i=0;i<3;++i) mwx_awdl_reset_rate(sc,i);
+    sc->sc_awdl_tx_status.ofdmOnly=!mwx_awdl_ht_enabled();
+    sc->sc_awdl_tx_status.phy=mwx_awdl_phy();
+    sc->sc_awdl_tx_status.band2g=false;
+    sc->sc_awdl_tx_status.wide=false;
+    sc->sc_awdl_roc_center80=0;
+    sc->sc_awdl_wide_off=false;
+    sc->sc_awdl_ra_off=false;
+    sc->sc_awdl_ra_last_rate=0;
+    sc->sc_awdl_peer_wide_channels=0;
+    sc->sc_awdl_roc_infra_wide=false;
+    sc->sc_awdl_infra_wide_off=false;
+    sc->sc_awdl_infra_wide_rejects=0;
+    sc->sc_awdl_infra_wide_grants_session=0;
+    sc->sc_awdl_rx_wide=0;
+    sc->sc_awdl_peer_seen_at=0;
+    sc->sc_ic.ic_awdl_data_at=0;
+    sc->sc_awdl_native_session=mwx_awdl_native_new_session();
+    sc->sc_awdl_enabled=true;
+    IOLockUnlock(sc->sc_awdl_lock);
+    if(ctrl) ctrl->setProperty("MTKAWDLFirmwareStage","enabled");
+    return kIOReturnSuccess;
+}
+
 IOReturn MtkMwx::awdlEnable(const uint8_t *address, bool enable, const AwdlSyncGuard *guard)
 {
     mwx_softc *sc=com;
@@ -12292,6 +14274,9 @@ IOReturn MtkMwx::awdlEnable(const uint8_t *address, bool enable, const AwdlSyncG
     }
     mwx_vif &v=sc->sc_awdl_vif;
     memset(&v,0,sizeof(v)); v.idx=1; v.omac_idx=1; v.wmm_idx=1;
+    // TODO(connac3): MT7927 binds a BSS to one DBDC band and AWDL hops
+    // between 2.4 and 5 GHz; this leaves the choice to the firmware.
+    if(mwx_is_connac3(sc)) v.band_idx=MTK_WLAN_C3_BAND_IDX_AUTO;
     memset(sc->sc_awdl_peer_used,0,sizeof(sc->sc_awdl_peer_used));
     v.vif_mn.wcid=MWX_WTBL_RESERVED-1;
     memcpy(sc->sc_awdl_address,address,6);
@@ -12303,6 +14288,7 @@ IOReturn MtkMwx::awdlEnable(const uint8_t *address, bool enable, const AwdlSyncG
     MWX_DEV_LOG(sc,"AWDL enable device-bss result=%d\n",rv);
     if((check=current())!=kIOReturnSuccess) return check;
     if(rv) return kIOReturnIOError;
+    if(mwx_is_connac3(sc)) return mwx_c3_awdl_enable_finish(sc,operation.epoch,guard);
     // A separate multicast/legacy TX entry; no infrastructure encryption or
     // header translation. Firmware owns ACK/retries on the raw 802.11 frame.
     mbuf_t m=mwx_alloc_sta_req_tlv(sizeof(sta_req_hdr));
@@ -12488,6 +14474,13 @@ IOReturn MtkMwx::awdlReserve(uint8_t channel,uint32_t durationMs,AwdlRocTiming *
     }
     com->sc_awdl_vif.vif_mn.ni.ni_chan=&com->sc_ic.ic_channels[channel];
     mtkawdl::put32(request+20,durationMs); request[24]=0xff;
+    if(mwx_is_connac3(com)) {
+        memset(request,0,sizeof(request));
+        if(mwx_c3_awdl_roc_request(com,token,channel,center80 ? CMD_CBW_80MHZ :
+            infraWide ? infraBw : CMD_CBW_20MHZ,center80 ? center80 : infraCenter,
+            durationMs,request))
+            return kIOReturnBadArgument;
+    }
     IOLockLock(com->sc_awdl_lock);
     if(com->sc_awdl_epoch!=operation.epoch || com->sc_awdl_stopping) {
         IOLockUnlock(com->sc_awdl_lock); return kIOReturnAborted;
@@ -13109,6 +15102,10 @@ IOReturn MtkMwx::awdlPeer(const uint8_t *address,bool add)
     if(!com || !com->sc_awdl_enabled || com->sc_resetting || com->sc_detaching)
         return kIOReturnNotReady;
     if(!address || !mtkawdl::unicast(address)) return kIOReturnBadArgument;
+    // TODO(connac3): peer stations need a STA_REC builder for an
+    // infrastructure-station peer of a P2P interface (CONNECTION_INFRA_STA
+    // plus WTBL fields); the Connac3 builders only describe our AP.
+    if(mwx_is_connac3(com)) return add ? kIOReturnUnsupported : kIOReturnSuccess;
     // The caller may pass node.ni_macaddr itself when deleting a peer.
     // Preserve it before clearing that node after the firmware response.
     uint8_t peerAddress[6]; memcpy(peerAddress,address,6); address=peerAddress;
