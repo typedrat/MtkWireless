@@ -27,7 +27,7 @@
 			<key>IOClass</key>
 			<string>MtkPCIEDeviceWrapper</string>
 			<key>IOPCIPrimaryMatch</key>
-			<string>0x796114c3 0x060814c3 0x792214c3 0x061614c3</string>
+			<string>0x796114c3 0x060814c3 0x792214c3 0x061614c3 0x792514c3 0x071714c3 0x792714c3 0x663914c3 0x073814c3</string>
 			<key>IOProbeScore</key>
 			<integer>70000</integer>
 			<key>IOProviderClass</key>
