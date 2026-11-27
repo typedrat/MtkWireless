@@ -557,11 +557,11 @@ static const struct mwx_dma_layout mwx_dma_connac2 = {
 	.irq_rx_wm2 = MT_INT_RX_DONE_WM2,
 };
 
-/* Connac3 TX done: band 0, MCU rings 15/17, FWDL 16, and rings 4-18
- * (Linux MT_INT_TX_DONE_ALL; on MT7927 that range overlaps RX bits 12-15,
- * which only means an extra TX cleanup pass). */
-#define MWX_C3_INT_TX_DONE_ALL	((1U << 0) | (1U << 25) | (1U << 26) | \
-				 (1U << 27) | 0x0007fff0)
+/* Connac3 TX done (Linux MT_INT_TX_DONE_ALL): MCU rings 15/17, FWDL 16
+ * and bits 4-18, band 0 (bit 4) included. On MT7927 that range overlaps
+ * RX bits 12-15, which only costs an extra TX cleanup pass. */
+#define MWX_C3_INT_TX_DONE_ALL	((1U << 25) | (1U << 26) | (1U << 27) | \
+				 0x0007fff0)
 
 /* Ring 1 is never filled by the MT7925 firmware; Linux leaves it unused,
  * but programs its prefetch, so it is safe to post buffers there and keep
@@ -5531,7 +5531,6 @@ mwx_dma_disable(struct mwx_softc *sc, int force)
 #define MWX_C3_RX_RING_EXT_CTRL(n)	(0xd4680 + 4 * (n))
 #define MWX_C3_TX_RING_EXT_CTRL(n)	(0xd4600 + 4 * (n))
 #define MWX_C3_WFDMA0_GLO_CFG_EXT1	0xd42b4
-#define MWX_C3_UWFDMA0_GLO_CFG_EXT1	0x7c0242b4
 #define MWX_C3_WFDMA_PREFETCH_CTRL	0xd7030
 #define MWX_C3_WFDMA_PREFETCH_CFG(n)	(0xd70f0 + 4 * (n))
 #define MWX_C3_GLO_CFG_FW_DWLD_BYPASS_DMASHDL	(1U << 9)
@@ -5580,12 +5579,8 @@ mwx_c3_wfdma_setup(struct mwx_softc *sc)
 		mwx_set(sc, MT_WFDMA0_GLO_CFG, MWX_C3_GLO_CFG_ADDR_EXT_EN |
 		    MWX_C3_GLO_CFG_FW_DWLD_BYPASS_DMASHDL);
 		mwx_clear(sc, MT_WFDMA0_GLO_CFG, MWX_C3_GLO_CFG_CSR_LBK_RX_Q_SEL_EN);
-		/* Linux writes the WFDMA0 copy on MT7927, the UWFDMA0 one on
-		 * MT7925. */
-		mwx_set(sc, MWX_C3_WFDMA0_GLO_CFG_EXT1, 1U << 28);
-	} else {
-		mwx_set(sc, MWX_C3_UWFDMA0_GLO_CFG_EXT1, 1U << 28);
 	}
+	mwx_set(sc, MWX_C3_WFDMA0_GLO_CFG_EXT1, 1U << 28);
 	mwx_set(sc, MT_WFDMA0_INT_RX_PRI, 0x0f00);
 	mwx_set(sc, MT_WFDMA0_INT_TX_PRI, 0x7f00);
 }
@@ -5596,7 +5591,10 @@ mwx_dma_enable(struct mwx_softc *sc)
 	if (mwx_is_connac3(sc)) {
 		mwx_c3_dma_prefetch(sc);
 		mwx_write(sc, MT_WFDMA0_RST_DTX_PTR, ~0);
-		mwx_write(sc, MT_WFDMA0_RST_DRX_PTR, ~0);
+		/* Linux resets the RX indices here only on MT7925; MT7927
+		 * resets them when DMA is disabled. */
+		if (sc->sc_hwtype == MWX_HW_MT7925)
+			mwx_write(sc, MT_WFDMA0_RST_DRX_PTR, ~0);
 		goto prefetched;
 	}
 #define PREFETCH(base, depth)   ((base) << 16 | (depth))
